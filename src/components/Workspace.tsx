@@ -1561,19 +1561,24 @@ export function Workspace({ threadId }: { threadId?: string }) {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [activeId])
-  // The hub: the machines added under Settings → Machines, checked now and every minute. Only on
-  // the computer itself (a paired phone can't manage machines). Offline ones drop out of the
-  // sidebar until they answer again.
+  // The hub: the machines added under Settings → Machines, checked now and every minute. Offline
+  // ones drop out of the sidebar until they answer again. A paired device (another computer, a
+  // tablet) can't manage machines, so it asks machines/hub, which lists only the online ones by
+  // id and name, like the iPhone app; their threads then come through /api/m/<machine>/ as here.
   useEffect(() => {
-    if (!bootstrap || bootstrap.remote) return
+    if (!bootstrap) return
+    const remote = Boolean(bootstrap.remote)
     let cancelled = false
     const load = () =>
-      api<MachineSummary[]>('machines')
+      (remote
+        ? api<HubMachine[]>('machines/hub')
+        : api<MachineSummary[]>('machines').then((list) =>
+            list.filter((machine) => machine.status === 'online'),
+          )
+      )
         .then((list) => {
           if (cancelled) return
-          const online = list
-            .filter((machine) => machine.status === 'online')
-            .map((machine) => ({ id: machine.id, name: machine.name }))
+          const online = list.map((machine) => ({ id: machine.id, name: machine.name }))
           setMachines((current) =>
             JSON.stringify(current) === JSON.stringify(online) ? current : online,
           )
