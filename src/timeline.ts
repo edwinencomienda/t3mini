@@ -57,34 +57,124 @@ const running = (status: Status) =>
 const noBlocks: Block[] = []
 const noCards: (StatusBlock | DelegationBlock)[] = []
 
+// Fast non-whitespace check without allocating a trimmed copy of multi-KB message text.
+function hasText(text: string): boolean {
+  const len = text.length
+  if (!len) return false
+  if (text.charCodeAt(0) > 32 || text.charCodeAt(len - 1) > 32) return true
+  for (let i = 1; i < len - 1; i++) if (text.charCodeAt(i) > 32) return true
+  return false
+}
+
+const cmpWork = (a: WorkItem, b: WorkItem) =>
+  a.at && b.at ? (a.at < b.at ? -1 : a.at > b.at ? 1 : 0) : a.at ? -1 : b.at ? 1 : 0
+
+// Single-slot incremental cache for buildTurns: while a reply streams in a long thread,
+// earlier finished turns (often 50-100+ of them) keep their exact message references and Turn
+// object identities, so we skip rebuilding them and memoized turn views skip re-rendering them.
+type BuiltCache = {
+  messages: Message[]
+  activities: Activity[]
+  status: Status
+  completedAt?: string
+  todos?: Todo[]
+  turns: Turn[]
+  prefixTurnCount: number
+  prefixMsgCount: number
+  currentStartAt?: string
+  hasPrefixActivities: boolean
+}
+let lastBuilt: BuiltCache | undefined
+
+function activitiesAfter(activities: Activity[], minAt: string | undefined): boolean {
+  if (!activities.length) return true
+  if (!minAt) return false
+  for (let i = 0; i < activities.length; i++) {
+    const at = activities[i]!.startedAt
+    if (at && at < minAt) return false
+  }
+  return true
+}
+
 export function buildTurns(thread: ThreadState): Turn[] {
-  const turns: Turn[] = []
-  for (const message of thread.messages) {
-    if (message.role === 'user' || !turns.length)
+  const msgs = thread.messages
+  const acts = thread.activities
+  if (
+    lastBuilt &&
+    lastBuilt.messages === msgs &&
+    lastBuilt.activities === acts &&
+    lastBuilt.status === thread.status &&
+    lastBuilt.completedAt === thread.completedAt &&
+    lastBuilt.todos === thread.todos
+  ) {
+    return lastBuilt.turns
+  }
+
+  let turns: Turn[]
+  let startMsg = 0
+  let prefixTurnCount = 0
+  let reusedPrefix = false
+
+  if (
+    lastBuilt &&
+    lastBuilt.prefixTurnCount > 0 &&
+    msgs.length >= lastBuilt.prefixMsgCount &&
+    ((lastBuilt.activities === acts && !lastBuilt.hasPrefixActivities) ||
+      activitiesAfter(acts, lastBuilt.currentStartAt))
+  ) {
+    let same = true
+    const prevMsgs = lastBuilt.messages
+    const count = lastBuilt.prefixMsgCount
+    for (let i = 0; i < count; i++) {
+      if (msgs[i] !== prevMsgs[i]) {
+        same = false
+        break
+      }
+    }
+    if (same) {
+      turns = lastBuilt.turns.slice(0, lastBuilt.prefixTurnCount)
+      prefixTurnCount = lastBuilt.prefixTurnCount
+      startMsg = count
+      reusedPrefix = true
+    } else {
+      turns = []
+    }
+  } else {
+    turns = []
+  }
+
+  const turnStartMsg: number[] = []
+  for (let i = startMsg; i < msgs.length; i++) {
+    const message = msgs[i]!
+    if (message.role === 'user' || !turns.length) {
+      turnStartMsg.push(i)
       turns.push({
         key: message.id,
         ...(message.role === 'user' ? { user: message } : {}),
         work: [],
-        blocks: [],
+        blocks: noBlocks,
         cards: noCards,
         replies: [],
         done: true,
         steps: 0,
         ...(message.role === 'user' ? { startedAt: message.createdAt } : {}),
       })
+    }
     if (message.role === 'assistant')
-      turns.at(-1)!.work.push({ kind: 'note', message, at: message.createdAt })
+      turns[turns.length - 1]!.work.push({ kind: 'note', message, at: message.createdAt })
   }
-  if (!turns.length && thread.activities.length)
+  if (!turns.length && acts.length) {
+    turnStartMsg.push(0)
     turns.push({
       key: 'work',
       work: [],
-      blocks: [],
+      blocks: noBlocks,
       cards: noCards,
       replies: [],
       done: true,
       steps: 0,
     })
+  }
   if (!turns.length) return turns
 
   // The turn the current run belongs to: the one started by your latest message that was sent
@@ -92,21 +182,30 @@ export function buildTurns(thread: ThreadState): Turn[] {
   let current = turns.length - 1
   while (current > 0 && (turns[current]!.user?.queued || turns[current]!.user?.unsent)) current--
 
+  // If the current turn ended up inside the reused prefix (e.g. a queued message was the only
+  // thing after prefix), fall back to full rebuild once.
+  if (reusedPrefix && current < prefixTurnCount) {
+    lastBuilt = undefined
+    return buildTurns(thread)
+  }
+
   // Steps join the turn whose message came before them; older steps without a start time
   // belong to the current run's turn.
   const dated: { index: number; at: string }[] = []
-  for (let n = 0; n <= current; n++) {
+  for (let n = prefixTurnCount; n <= current; n++) {
     const at = turns[n]!.startedAt
     if (at) dated.push({ index: n, at })
   }
   const hasTodo = new Set<number>()
+  let hasPrefixActivities = false
   let cursor = 0
-  for (const activity of thread.activities) {
+  for (let a = 0; a < acts.length; a++) {
+    const activity = acts[a]!
     let index = current
     const startedAt = activity.startedAt
     if (startedAt) {
       if (!dated.length || startedAt < dated[0]!.at) {
-        index = 0
+        index = prefixTurnCount
       } else {
         // Activities arrive mostly in time order, so try advancing from the last matched turn
         // before falling back to binary search over dated turns.
@@ -125,6 +224,7 @@ export function buildTurns(thread: ThreadState): Turn[] {
         index = dated[cursor]!.index
       }
     }
+    if (index < current) hasPrefixActivities = true
     const turn = turns[index]!
     // To-do updates become one checklist card (not steps), placed at the first one.
     if (activity.todo) {
@@ -138,11 +238,8 @@ export function buildTurns(thread: ThreadState): Turn[] {
     turn.steps++
   }
 
-  const cmpWork = (a: WorkItem, b: WorkItem) =>
-    a.at && b.at ? (a.at < b.at ? -1 : a.at > b.at ? 1 : 0) : a.at ? -1 : b.at ? 1 : 0
-
   const active = running(thread.status)
-  for (let index = 0; index < turns.length; index++) {
+  for (let index = prefixTurnCount; index < turns.length; index++) {
     const turn = turns[index]!
     // The turn's checklist: the live one for the current run (only if this run wrote one, so a
     // list from before turns were given their own can't show up in the wrong turn), otherwise
@@ -172,7 +269,8 @@ export function buildTurns(thread: ThreadState): Turn[] {
     turn.done = !(active && index >= current)
     if (!turn.done) {
       let cards: (StatusBlock | DelegationBlock)[] | undefined
-      for (const item of turn.work) {
+      for (let i = 0; i < turn.work.length; i++) {
+        const item = turn.work[i]!
         if (item.kind !== 'note' || !item.message.blocks?.length) continue
         for (const block of item.message.blocks)
           if (block.type === 'status' || block.type === 'delegation') (cards ??= []).push(block)
@@ -182,7 +280,7 @@ export function buildTurns(thread: ThreadState): Turn[] {
       let answerIndex = -1
       for (let i = turn.work.length - 1; i >= 0; i--) {
         const item = turn.work[i]!
-        if (item.kind === 'note' && (item.message.text.trim() || item.message.blocks?.length)) {
+        if (item.kind === 'note' && (hasText(item.message.text) || item.message.blocks?.length)) {
           answerIndex = i
           turn.answer = item.message
           break
@@ -194,7 +292,7 @@ export function buildTurns(thread: ThreadState): Turn[] {
         if (i === answerIndex) continue
         const item = turn.work[i]!
         if (item.kind === 'note') {
-          if (item.message.endsReply && item.message.text.trim()) {
+          if (item.message.endsReply && hasText(item.message.text)) {
             turn.replies.push(item.message)
             continue
           }
@@ -223,6 +321,22 @@ export function buildTurns(thread: ThreadState): Turn[] {
       index === current && thread.completedAt && turn.done
         ? thread.completedAt
         : (turn.answer?.createdAt ?? lastNoteAt)
+  }
+
+  // Record the finished prefix before `current` so subsequent streaming updates skip it.
+  const currentLocal = current - prefixTurnCount
+  const nextPrefixMsgCount = current > prefixTurnCount ? turnStartMsg[currentLocal]! : startMsg
+  lastBuilt = {
+    messages: msgs,
+    activities: acts,
+    status: thread.status,
+    completedAt: thread.completedAt,
+    todos: thread.todos,
+    turns,
+    prefixTurnCount: current,
+    prefixMsgCount: nextPrefixMsgCount,
+    currentStartAt: turns[current]?.startedAt,
+    hasPrefixActivities,
   }
   return turns
 }
@@ -274,6 +388,9 @@ export function foldLabel(turn: Turn, status?: Status) {
   return parts.join(' · ')
 }
 
+const clockFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+
 // The line at the very bottom of a thread once its latest turn ends, like Claude Code:
 // "Worked for 24s · done 2:00 PM" ("Stopped after…" / "Failed after…" when it ended early).
 // The date is added when it didn't end today. Undefined without both times.
@@ -282,11 +399,9 @@ export function finishLabel(turn: Turn, status?: Status, now = new Date()) {
   if (!time || !turn.endedAt) return undefined
   const [verb, joiner] = verbs(status)
   const ended = new Date(turn.endedAt)
-  const clock = ended.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const clock = clockFormat.format(ended)
   const day =
-    ended.toDateString() === now.toDateString()
-      ? ''
-      : `${ended.toLocaleDateString([], { month: 'short', day: 'numeric' })}, `
+    ended.toDateString() === now.toDateString() ? '' : `${shortDateFormat.format(ended)}, `
   const done = status === 'interrupted' || status === 'failed' ? '' : 'done '
   return `${verb} ${joiner} ${time} · ${done}${day}${clock}`
 }
@@ -306,23 +421,68 @@ export function liveNote(work: WorkItem[]): string | undefined {
     if (line) return line
   }
 }
+const isSpace = (code: number) =>
+  code === 32 || code === 9 || code === 13 || code === 11 || code === 12 || code === 160
+
+// Finds the start index of the last blank-line separator (\n[whitespace]*\n) in text[0..limit],
+// scanning backwards in O(tail length) instead of a backtracking regex over the whole string.
+function lastBlankLine(text: string, limit = text.length): number {
+  let pos = limit
+  while (pos > 0) {
+    const nl2 = text.lastIndexOf('\n', pos - 1)
+    if (nl2 <= 0) return -1
+    let i = nl2 - 1
+    while (i >= 0 && isSpace(text.charCodeAt(i))) i--
+    if (i >= 0 && text.charCodeAt(i) === 10) return i
+    pos = nl2
+  }
+  return -1
+}
+
+// Counts lines starting with optional whitespace + ``` without allocating a match array.
+function countFenceStarts(text: string, end: number): { count: number; lastAt: number } {
+  let count = 0
+  let lastAt = -1
+  let idx = text.indexOf('```')
+  while (idx >= 0 && idx < end) {
+    // Check that only whitespace precedes idx on its line.
+    let i = idx - 1
+    while (i >= 0 && isSpace(text.charCodeAt(i))) i--
+    if (i < 0 || text.charCodeAt(i) === 10) {
+      count++
+      lastAt = idx
+    }
+    idx = text.indexOf('```', idx + 3)
+  }
+  return { count, lastAt }
+}
+
 function finishedText(text: string) {
-  const end = text.search(/\n\s*\n(?![\s\S]*\n\s*\n)/)
-  let done = end < 0 ? '' : text.slice(0, end)
-  // An unclosed code block: up to where it opened.
-  if ((done.match(/^\s*```/gm)?.length ?? 0) % 2) done = done.slice(0, done.lastIndexOf('```'))
-  return done
+  const end = lastBlankLine(text)
+  if (end < 0) return ''
+  // Fast path: no code fence anywhere in the finished prefix.
+  const fence = countFenceStarts(text, end)
+  return text.slice(0, fence.count % 2 ? fence.lastAt : end)
 }
 
 // The working line's text from the agent's latest note: its last paragraph, as plain words
 // (Markdown marks, links, and list bullets dropped), on one line.
 export function noteLine(text: string) {
-  const paragraph =
-    text
-      .split(/\n\s*\n/)
-      .map((part) => part.trim())
-      .filter((part) => part && !part.startsWith('```'))
-      .at(-1) ?? ''
+  let end = text.length
+  let paragraph = ''
+  while (end > 0) {
+    const sep = lastBlankLine(text, end)
+    const start = sep < 0 ? 0 : sep + 1
+    // Advance past blank-line whitespace after sep.
+    const candidate = text.slice(start, end).trim()
+    if (candidate && !candidate.startsWith('```')) {
+      paragraph = candidate
+      break
+    }
+    if (sep < 0) break
+    end = sep
+  }
+  if (!paragraph) return ''
   return paragraph
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+/gm, '')

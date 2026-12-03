@@ -8,20 +8,72 @@
 const continues = /^(\s|[-*+](\s|$)|\d{1,9}[.)](\s|$)|>|\||\[)/
 const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/
 
+// Incremental cache for the streaming reply currently growing by appends: resumes scanning from
+// the start of the last chunk instead of re-splitting and rescanning the whole text every tick.
+let cachedText = ''
+let cachedChunks: string[] = []
+let cachedTailStart = 0
+
+function isBlankLine(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i)
+    if (c !== 32 && c !== 9 && c !== 13) return false
+  }
+  return true
+}
+
 // The text in pieces, cut only before a complete line that starts a new top-level block after a
 // blank line, outside fenced code. Joined, the pieces are the text.
 export function markdownChunks(text: string): string[] {
-  const lines = text.split('\n')
-  const chunks: string[] = []
-  let start = 0
+  if (text === cachedText && cachedChunks.length) return cachedChunks
+
+  let chunks: string[]
+  let chunkStart: number
+  let pos: number
+
+  // Streaming fast path: if text grew by appending to the last call, reuse every finished chunk
+  // and only scan from the start of the last chunk (guaranteed outside any open fence because a
+  // cut never happens inside fenced code).
+  if (
+    cachedChunks.length > 1 &&
+    cachedTailStart > 0 &&
+    text.length >= cachedText.length &&
+    text.startsWith(cachedText)
+  ) {
+    chunks = cachedChunks.slice(0, -1)
+    chunkStart = cachedTailStart
+    pos = cachedTailStart
+  } else {
+    chunks = []
+    chunkStart = 0
+    pos = 0
+  }
+
   let fence: string | undefined
   let afterBlank = false
-  // The last line may still be arriving ("1" becoming "1. item"), so it never starts a piece.
-  for (let index = 0; index < lines.length - 1; index++) {
-    const line = lines[index]!
-    const marker = fenceLine.exec(line)
+  const len = text.length
+
+  // The last line may still be arriving ("1" becoming "1. item"), so it never starts a piece:
+  // only process complete lines that end with '\n'.
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos)
+    if (nl < 0) break
+    const blank = isBlankLine(text, pos, nl)
+    if (blank) {
+      if (fence) afterBlank = false
+      else afterBlank = true
+      pos = nl + 1
+      continue
+    }
+    const first = text.charCodeAt(pos)
+    // Only extract the line slice when needed (fence check or cut check).
+    let line: string | undefined
+    let marker: RegExpExecArray | null = null
+    if (fence || first === 96 || first === 126 || first === 32) {
+      line = text.slice(pos, nl)
+      marker = fenceLine.exec(line)
+    }
     if (fence) {
-      // A closing fence: the same character, at least as long, nothing after it.
       if (
         marker &&
         marker[1]![0] === fence[0] &&
@@ -30,15 +82,24 @@ export function markdownChunks(text: string): string[] {
       )
         fence = undefined
       afterBlank = false
+      pos = nl + 1
       continue
     }
-    if (afterBlank && line.trim() && index > start && !continues.test(line)) {
-      chunks.push(lines.slice(start, index).join('\n') + '\n')
-      start = index
+    if (afterBlank && pos > chunkStart) {
+      line ??= text.slice(pos, nl)
+      if (!continues.test(line)) {
+        chunks.push(text.slice(chunkStart, pos))
+        chunkStart = pos
+      }
     }
     if (marker) fence = marker[1]
-    afterBlank = !line.trim()
+    afterBlank = false
+    pos = nl + 1
   }
-  chunks.push(lines.slice(start).join('\n'))
+
+  chunks.push(text.slice(chunkStart))
+  cachedText = text
+  cachedChunks = chunks
+  cachedTailStart = chunkStart
   return chunks
 }

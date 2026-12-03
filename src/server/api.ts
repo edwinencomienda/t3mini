@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { activitiesFor, getService, HttpError } from './service'
-import { ThreadDiff } from '../thread-patch'
 import { pickProjectFolder } from './folder-picker'
 import { getModels } from './models'
 import { dirname, join } from 'node:path'
@@ -41,18 +40,26 @@ import {
   transcriptionThread,
 } from './dictation'
 import { registerDictationStream } from './dictation-stream'
-import { atMac } from './presence'
+import { registerEventsStream } from './events-stream'
 import {
-  latestProviderUpdates,
-  onProviderUpdates,
-  providerUpdates,
-  updateProvider,
-} from './cli-updates'
-import { appUpdate, latestAppUpdate, onAppUpdate, restartApp, restartWhenIdle } from './app-update'
+  changedParts,
+  encodeSseFrame,
+  invalidateDynamicBatch,
+  ListPacer,
+  listTimesEvery,
+  LiveConnection,
+  sseKeepalive,
+} from './live-updates'
+import { atMac } from './presence'
+import { onProviderUpdates, providerUpdates, updateProvider } from './cli-updates'
+import { appUpdate, onAppUpdate, restartApp, restartWhenIdle } from './app-update'
 
-// Live dictation is a WebSocket, which the HTTP servers route to this module (see vite.config.ts
-// and server.mjs).
+// Live dictation and live events are WebSockets, which the HTTP servers route to these modules
+// (see vite.config.ts and app-server.mjs).
 registerDictationStream()
+registerEventsStream()
+
+export { changedParts, ListPacer, listTimesEvery }
 
 // This application launches local agents. Keep every endpoint loopback-only and same-origin.
 // The push notifications store, next to the other data (one per process).
@@ -84,58 +91,12 @@ export function isHttpError(error: unknown): error is HttpError {
     typeof (error as { status?: unknown }).status === 'number'
   )
 }
-// A streaming reply bumps its thread's updatedAt on every update, which would resend the whole
-// thread list to every tab ten times a second, though the sidebar shows those times to the
-// minute. A list that differs from the last one sent only in updatedAt waits up to
-// `listTimesEvery`; any other change (status, title, unread, a new thread) goes out at once.
-export const listTimesEvery = 5_000
 // Updates a live-update stream may have waiting for a reader (~20 s of a streaming reply).
 export const maxQueuedUpdates = 200
-// The list's JSON without its updatedAt values. In JSON a quote inside a string is escaped, so
-// the pattern only ever matches the field itself. One per notification (all tabs share it).
-let lastList: { json: string; shape: string } | undefined
-const listShape = (json: string) => {
-  if (lastList?.json !== json) lastList = { json, shape: json.replace(/"updatedAt":"[^"]*"/g, '') }
-  return lastList.shape
-}
-export class ListPacer {
-  private shape?: string
-  private sentAt = -Infinity
-  // True: leave the list (its JSON, as sent) out of this update.
-  hold(json: string, now = Date.now()) {
-    const shape = listShape(json)
-    if (shape === this.shape && now - this.sentAt < listTimesEvery) return true
-    this.shape = shape
-    this.sentAt = now
-    return false
-  }
-}
 // A file's bytes as a response body without copying them (new Uint8Array(buffer) copies; this
 // is a view of the same memory, typed the way Response accepts).
 const bodyOf = (bytes: Uint8Array) =>
   new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
-// Live updates send each tab only the parts of the snapshot that changed since its last update
-// (the whole snapshot on connect). While another thread streams, a tab gets its thread list but
-// not its own open thread again, and nothing at all when none of its parts changed. Missing keys
-// mean "unchanged". `sent` is the connection's memory: each part as last sent.
-// extra: parts sent as they are, every time (already diffed, like the open thread's patch).
-export function changedParts(
-  sent: Map<string, string>,
-  snapshot: Record<string, unknown>,
-  extra: Record<string, unknown> = {},
-  stringify: (value: unknown) => string = (value) => JSON.stringify(value ?? null),
-) {
-  const parts: string[] = []
-  for (const [key, value] of Object.entries(snapshot)) {
-    const json = stringify(value)
-    if (sent.get(key) === json) continue
-    sent.set(key, json)
-    parts.push(`${JSON.stringify(key)}:${json}`)
-  }
-  for (const [key, value] of Object.entries(extra))
-    parts.push(`${JSON.stringify(key)}:${JSON.stringify(value ?? null)}`)
-  return parts.length ? `{${parts.join(',')}}` : undefined
-}
 // One saved video or sound, whole or the byte range asked for ("bytes=START-END", "bytes=START-",
 // or "bytes=-SUFFIX"). Served only with its own media type, no sniffing, and no scripts.
 export async function serveMedia(
@@ -191,40 +152,6 @@ function devServerPorts(processes: { status: string; url?: string; urls?: string
     .filter(Boolean)
 }
 const watchedPreviews = new WeakSet<object>()
-// Live updates: every open tab handles the same notification, so they share one base snapshot
-// (threads, projects, processes…) regardless of which thread each tab has open, and serialize
-// each object once. Kept for one notification only: a new one (service.version) or the next
-// microtask starts over.
-let shared:
-  | {
-      version: number
-      base?: ReturnType<Service['baseSnapshot']>
-      json: WeakMap<object, string>
-    }
-  | undefined
-type Service = Awaited<ReturnType<typeof getService>>
-function sharedUpdate(service: Service) {
-  if (!shared || shared.version !== service.version) {
-    const current = { version: service.version, json: new WeakMap<object, string>() }
-    shared = current
-    queueMicrotask(() => {
-      if (shared === current) shared = undefined
-    })
-  }
-  return shared
-}
-function sharedSnapshot(service: Service, id: string | undefined) {
-  const update = sharedUpdate(service)
-  const base = (update.base ??= service.baseSnapshot())
-  return { ...base, thread: id ? (service.store.threads.get(id) ?? null) : null }
-}
-function sharedJson(service: Service, value: unknown) {
-  if (typeof value !== 'object' || value === null) return JSON.stringify(value ?? null)
-  const cache = sharedUpdate(service).json
-  let json = cache.get(value)
-  if (json === undefined) cache.set(value, (json = JSON.stringify(value)))
-  return json
-}
 export async function handleApi(request: Request) {
   try {
     checkRequest(request)
@@ -609,7 +536,9 @@ export async function handleApi(request: Request) {
       if (parts[1] && !parts[2] && request.method === 'POST') {
         const provider = z.enum(['codex', 'claude']).parse(parts[1])
         const busy = service.busy(provider)
-        return Response.json(await updateProvider(provider, busy))
+        const result = await updateProvider(provider, busy)
+        service.invalidateEnvCache()
+        return Response.json(result)
       }
     }
     // A newer t3mini installed while this one runs (app-update.ts): restart onto it, now or
@@ -855,51 +784,34 @@ export async function handleApi(request: Request) {
       // patch=1: the open thread comes whole once, then as patches (src/thread-patch.ts). Tabs
       // that don't ask (a hub running an older t3mini) get the whole thread when it changes.
       const patches = url.searchParams.get('patch') === '1'
+      const append = url.searchParams.get('append') === '1'
       let cleanup = () => {}
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const encode = new TextEncoder()
-          const sent = new Map<string, string>()
-          const diff = new ThreadDiff(
-            (value) => sharedJson(service, value),
-            url.searchParams.get('append') === '1',
-          )
-          const pacer = new ListPacer()
+          const conn = new LiveConnection(service, { patches, append, threadId: id })
           const push = () => {
             try {
-              const { thread, threads, ...snapshot } = sharedSnapshot(service, id)
-              const changes = changedParts(
-                sent,
-                {
-                  ...snapshot,
-                  ...(pacer.hold(sharedJson(service, threads)) ? {} : { threads }),
-                  ...(patches ? {} : { thread }),
-                  // Updates (shown on every device, phones and other computers' hubs too): this
-                  // server's agent CLIs (cli-updates.ts), a newer t3mini installed
-                  // (app-update.ts), and those of the machines it follows (hub-watch.ts).
-                  providerUpdates: latestProviderUpdates(),
-                  appUpdate: latestAppUpdate(),
-                  machineUpdates: service.hub?.updates?.() ?? [],
-                },
-                patches ? diff.next(thread) : undefined,
-                (value) => sharedJson(service, value),
-              )
+              const changes = conn.nextPayload()
               if (!changes) return
               // A tab that stopped reading (a stalled connection) would queue every update in
               // memory; end it instead. EventSource reconnects and gets the whole snapshot.
               if ((controller.desiredSize ?? 0) < -maxQueuedUpdates) return close()
-              controller.enqueue(encode.encode(`data: ${changes}\n\n`))
+              controller.enqueue(encodeSseFrame(service, changes))
             } catch {
               cleanup()
             }
           }
+          const pushDynamic = () => {
+            invalidateDynamicBatch()
+            push()
+          }
           const unsubscribe = service.subscribe(push)
-          const unwatchApp = onAppUpdate(push)
-          const unwatchProviders = onProviderUpdates(push)
-          const unwatchMachines = service.hub?.onUpdates?.(push) ?? (() => {})
+          const unwatchApp = onAppUpdate(pushDynamic)
+          const unwatchProviders = onProviderUpdates(pushDynamic)
+          const unwatchMachines = service.hub?.onUpdates?.(pushDynamic) ?? (() => {})
           const heartbeat = setInterval(() => {
             try {
-              controller.enqueue(encode.encode(': keepalive\n\n'))
+              controller.enqueue(sseKeepalive())
             } catch {
               cleanup()
             }

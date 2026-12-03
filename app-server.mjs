@@ -165,12 +165,21 @@ export function startAppServer({ app, port, staticFile, label = 't3 mini' }) {
       outgoing.end('The server could not complete this request.')
     }
   })
-  // Live dictation's WebSocket goes to the handler the app registered
-  // (src/server/dictation-stream.ts); there are no other WebSockets in production.
+  // Live dictation (/api/dictation/stream) and live events (/api/events/ws) WebSockets go to the
+  // handlers registered by the app (src/server/dictation-stream.ts, src/server/events-stream.ts).
   server.on('upgrade', (request, socket, head) => {
-    const handle = globalThis.t3MiniDictationUpgrade
-    if (request.url?.startsWith('/api/dictation/stream') && handle) handle(request, socket, head)
-    else socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    const url = request.url ?? ''
+    if (url.startsWith('/api/dictation/stream')) {
+      const handle = globalThis.t3MiniDictationUpgrade
+      if (handle) return handle(request, socket, head)
+      return socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+    }
+    if (url.startsWith('/api/events/ws')) {
+      const handle = globalThis.t3MiniEventsUpgrade
+      if (handle) return handle(request, socket, head)
+      return socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+    }
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
   })
   // Stop means stop. Other signal listeners (Playwright adds one once the agents' browser has
   // run) would otherwise keep the server alive; exiting runs the 'exit' hooks, which stop agent

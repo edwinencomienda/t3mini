@@ -666,10 +666,7 @@ const MessageView = memo(
         {meta ? (
           <div className="message-actions">
             <time dateTime={message.createdAt}>
-              {new Date(message.createdAt).toLocaleTimeString([], {
-                hour: 'numeric',
-                minute: '2-digit',
-              })}
+              {messageTimeFormat.format(new Date(message.createdAt))}
             </time>
             {editable && message.role === 'user' ? (
               <>
@@ -749,6 +746,12 @@ function MachineTag({ name }: { name: string }) {
     </span>
   )
 }
+const messageTimeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric',
+  minute: '2-digit',
+})
+const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+
 // A project's name: the one you gave it in the sidebar, else its folder name.
 const projectLabel = (projects: ProjectSummary[], path: string) =>
   projects.find((project) => project.path === path)?.name || folderName(path)
@@ -770,7 +773,7 @@ function relativeTime(iso: string, now: number) {
   // Whole days, so a thread from yesterday reads "1d", matching Group by date's sections.
   const days = Math.max(1, Math.floor((now - Date.parse(iso)) / 86_400_000))
   if (days < 7) return `${days}d`
-  return new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return shortDateFormat.format(new Date(iso))
 }
 // The sidebar's right-hand label for a thread: what it waits for; Done or Failed for a turn that
 // ended while you weren't looking (until you open it); else when it last changed.
@@ -1312,7 +1315,11 @@ export function Workspace({ threadId }: { threadId?: string }) {
       ? [...localProjects, ...remote].sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
       : localProjects
   }, [localProjects, hub])
-  const projectName = (path: string) => projectLabel(projects, path)
+  const projectByPath = useMemo(
+    () => new Map(projects.map((project) => [project.path, project])),
+    [projects],
+  )
+  const projectName = (path: string) => projectByPath.get(path)?.name || folderName(path)
   const [processes, setProcesses] = useState<ProcessInfo[]>([])
   // Threads whose agent has a browser page open (browser_* tools).
   const [browsers, setBrowsers] = useState<BrowserInfo[]>([])
@@ -1391,18 +1398,261 @@ export function Workspace({ threadId }: { threadId?: string }) {
       })
     return () => controller.abort()
   }, [])
+  // Per-thread server revisions for WebSocket subscribe cache validation (O(1) unchanged acks).
+  const threadRevs = useRef(new Map<string, number>())
+  const eventsWs = useRef<WebSocket | null>(null)
+  const latestLocal = useRef<{
+    threads?: ThreadSummary[]
+    thread?: Thread | null
+    projects: ProjectSummary[]
+  }>({ projects: [] })
+  const [useSseFallback, setUseSseFallback] = useState(false)
+
+  // Persistent WebSocket for this computer's live updates (/api/events/ws): stays open across
+  // thread switches instead of tearing down EventSource and resending the workspace snapshot on
+  // every click. Falls back automatically to SSE (/api/events) if WebSocket upgrade isn't
+  // available.
   useEffect(() => {
-    // Show the cached copy right away (connection status stays as is; the new stream takes over).
-    setThread(activeId ? (threadCache.current.get(activeId) ?? null) : null)
+    if (useSseFallback || typeof WebSocket === 'undefined') return
+    let ws: WebSocket | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let attempts = 0
+    let openedOnce = false
+    let closed = false
+
+    const leaveDeleted = (id: string) => {
+      if (!id || selectedId.current !== id || deleting.current.has(id)) return
+      threadCache.current.delete(id)
+      threadRevs.current.delete(id)
+      drafts.current.delete(id)
+      notice.current = 'That thread was deleted.'
+      void navigate({ to: '/', replace: true })
+    }
+
+    const connect = () => {
+      if (closed) return
+      latestLocal.current = { projects: [] }
+      const current = selectedId.current
+      const localId = current && !parseRemote(current) ? current : undefined
+      const params = new URLSearchParams()
+      if (localId) {
+        params.set('thread', localId)
+        const rev = threadRevs.current.get(localId)
+        if (rev !== undefined) params.set('rev', String(rev))
+      }
+      const query = params.toString()
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      ws = new WebSocket(`${proto}//${location.host}/api/events/ws${query ? `?${query}` : ''}`)
+      const socket = ws
+      eventsWs.current = socket
+      const subscribedAtConnect = localId
+
+      socket.onopen = () => {
+        if (closed || eventsWs.current !== socket) return
+        attempts = 0
+        openedOnce = true
+        setConnected(true)
+        // If the user switched threads while the handshake was in flight, subscribe now.
+        const now = selectedId.current
+        const nowLocal = now && !parseRemote(now) ? now : undefined
+        if (nowLocal !== subscribedAtConnect) {
+          socket.send(
+            JSON.stringify({
+              type: 'subscribe',
+              thread: nowLocal ?? null,
+              ...(nowLocal !== undefined && threadRevs.current.has(nowLocal)
+                ? { rev: threadRevs.current.get(nowLocal) }
+                : {}),
+            }),
+          )
+        }
+      }
+
+      socket.onclose = () => {
+        if (eventsWs.current === socket) eventsWs.current = null
+        if (closed) return
+        setConnected(false)
+        if (!openedOnce) {
+          setUseSseFallback(true)
+          return
+        }
+        retry = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 10_000))
+      }
+
+      socket.onerror = () => {
+        // onclose handles reconnect / fallback.
+      }
+
+      socket.onmessage = (event) => {
+        if (closed || eventsWs.current !== socket) return
+        const data = JSON.parse(event.data as string) as {
+          threads?: ThreadSummary[]
+          projects?: ProjectSummary[]
+          thread?: Thread | null
+          threadPatch?: ThreadPatch
+          threadRev?: number
+          threadUnchanged?: string
+          threadMissing?: string
+          processes?: ProcessInfo[]
+          browsers?: BrowserInfo[]
+          ui?: UiSettings
+          activeTab?: string | null
+          persistenceError?: string | null
+          appUpdate?: AppUpdateState
+          providerUpdates?: ProviderUpdate[]
+          machineUpdates?: MachineUpdates[]
+        }
+        const latest = latestLocal.current
+        if (data.projects) {
+          latest.projects = data.projects
+          const nextProjects = data.projects
+          setProjects((current) => reuseItems(current, nextProjects, (project) => project.path))
+        }
+        if (data.processes) setProcesses(data.processes)
+        if (data.browsers) setBrowsers(data.browsers)
+        if (data.appUpdate) setAppUpdate(data.appUpdate)
+        if (data.providerUpdates) setProviderUpdates(data.providerUpdates)
+        if (data.machineUpdates) setMachineUpdates(data.machineUpdates)
+        if (data.activeTab !== undefined) setServerTab(data.activeTab)
+        if (data.ui) {
+          setGroupBy(data.ui.groupBy)
+          applyShared(data.ui)
+        }
+        if (data.threads) {
+          latest.threads = data.threads
+          announce(threadEvents(statuses.current, data.threads), latest.projects)
+          statuses.current = new Map(data.threads.map((item) => [item.id, item.status]))
+          const next = data.threads
+          setThreads((current) => reuseItems(current, next))
+        }
+        if (data.persistenceError) setError(data.persistenceError)
+        const activeNow = selectedId.current
+        const remoteNow = parseRemote(activeNow)
+        if (remoteNow) return
+
+        if (data.threadMissing) {
+          leaveDeleted(data.threadMissing)
+          return
+        }
+        if (data.threadUnchanged) {
+          if (data.threadRev !== undefined)
+            threadRevs.current.set(data.threadUnchanged, data.threadRev)
+          const cached = threadCache.current.get(data.threadUnchanged)
+          if (cached && activeNow === data.threadUnchanged) latest.thread = cached
+          return
+        }
+        let fromPatch = false
+        if (data.threadPatch) {
+          const base =
+            latest.thread?.id === data.threadPatch.id
+              ? latest.thread
+              : threadCache.current.get(data.threadPatch.id)
+          const patched = base ? applyThreadPatch(base, data.threadPatch) : null
+          if (!patched) {
+            // Patch didn't fit our copy: request the full thread over this same WebSocket.
+            threadRevs.current.delete(data.threadPatch.id)
+            if (socket.readyState === WebSocket.OPEN)
+              socket.send(JSON.stringify({ type: 'subscribe', thread: data.threadPatch.id }))
+            return
+          }
+          data.thread = patched
+          fromPatch = true
+        }
+        if (data.thread !== undefined) {
+          // Ignore stale frames from a thread we already switched away from.
+          if (data.thread && data.thread.id !== activeNow) return
+          if (!data.thread && activeNow) {
+            if (latest.threads && !latest.threads.some((item) => item.id === activeNow))
+              leaveDeleted(activeNow)
+            return
+          }
+          const next = data.thread
+            ? fromPatch
+              ? data.thread
+              : reuseThread(threadCache.current.get(data.thread.id), data.thread)
+            : null
+          if (next) {
+            threadCache.current.set(next.id, next)
+            if (data.threadRev !== undefined) threadRevs.current.set(next.id, data.threadRev)
+          }
+          latest.thread = next
+          setThread(next)
+        }
+      }
+    }
+
+    connect()
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      if (!eventsWs.current || eventsWs.current.readyState === WebSocket.CLOSED) {
+        clearTimeout(retry)
+        attempts = 0
+        connect()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      closed = true
+      clearTimeout(retry)
+      document.removeEventListener('visibilitychange', onVisible)
+      if (ws) {
+        if (eventsWs.current === ws) eventsWs.current = null
+        ws.close()
+      }
+    }
+  }, [useSseFallback])
+
+  useEffect(() => {
+    // Show the cached copy right away (connection status stays as is; the live stream takes over).
+    const cached = activeId ? (threadCache.current.get(activeId) ?? null) : null
+    setThread(cached)
     // A note left by the previous view (e.g. "That thread was deleted.") survives the switch.
     setError(notice.current ?? '')
     notice.current = undefined
     const controller = new AbortController()
     // A machine's thread (the hub): its details come from that machine's stream, not this one.
     const remoteActive = parseRemote(activeId)
-    // Load the thread directly too: a first visit shows up without waiting for the stream, and
-    // a deleted thread gets a clear error.
-    if (activeId)
+    let gone = false
+    const leave = () => {
+      if (gone || !activeId || deleting.current.has(activeId)) return
+      gone = true
+      threadCache.current.delete(activeId)
+      threadRevs.current.delete(activeId)
+      drafts.current.delete(activeId)
+      events?.close()
+      clearTimeout(retry)
+      notice.current = 'That thread was deleted.'
+      void navigate({ to: '/', replace: true })
+    }
+
+    // Fast path: persistent WebSocket is open — switch threads with a ~50-byte subscribe message
+    // instead of fetching the whole thread over HTTP and reconnecting EventSource.
+    const ws = eventsWs.current
+    if (!useSseFallback && ws && ws.readyState === WebSocket.OPEN) {
+      if (activeId && !remoteActive) {
+        latestLocal.current.thread = cached
+        const rev = cached ? threadRevs.current.get(activeId) : undefined
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            thread: activeId,
+            ...(rev !== undefined ? { rev } : {}),
+          }),
+        )
+      } else {
+        latestLocal.current.thread = null
+        ws.send(JSON.stringify({ type: 'subscribe', thread: null }))
+      }
+    }
+
+    // Load the thread over HTTP on first visit before the WebSocket is open, for remote machine
+    // threads, or when using the SSE fallback.
+    const needHttpFetch =
+      Boolean(activeId) &&
+      (Boolean(remoteActive) ||
+        useSseFallback ||
+        (!cached && (!ws || ws.readyState !== WebSocket.OPEN)))
+    if (activeId && needHttpFetch)
       api<Thread>(threadApi(activeId), 'GET', undefined, controller.signal)
         .then((fetched) => {
           // A machine's thread gets its hub id (src/hub.ts).
@@ -1417,32 +1667,21 @@ export function Workspace({ threadId }: { threadId?: string }) {
           if (error.status === 404) leave()
           else setError(error.message)
         })
-    // The open thread was deleted (here, on another device, or before this link was opened):
-    // go home like the desktop does after deleting, instead of waiting on a thread that's gone.
-    let gone = false
-    const leave = () => {
-      if (gone || !activeId || deleting.current.has(activeId)) return
-      gone = true
-      threadCache.current.delete(activeId)
-      drafts.current.delete(activeId)
-      events?.close()
-      clearTimeout(retry)
-      notice.current = 'That thread was deleted.'
-      void navigate({ to: '/', replace: true })
+
+    if (!useSseFallback) {
+      return () => {
+        controller.abort()
+      }
     }
-    // The browser retries a dropped stream by itself, but gives up for good if a retry gets an
-    // error response (for example while the server restarts). Reconnect ourselves with a
-    // growing delay so the page never sits on stale state.
+
+    // SSE fallback (used only if WebSocket upgrade was rejected or unavailable).
     let events: EventSource | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let attempts = 0
-    // The latest of each part, for checks that need parts that didn't change this time.
     let latest: { threads?: ThreadSummary[]; thread?: Thread | null; projects: ProjectSummary[] }
     const connect = () => {
       latest = { projects: [] }
       events = new EventSource(
-        // patch=1: the open thread arrives whole once, then only what changed (thread-patch.ts);
-        // append=1: a streaming reply as just its new text.
         `/api/events?patch=1&append=1${activeId && !remoteActive ? `&thread=${encodeURIComponent(activeId)}` : ''}`,
       )
       events.onopen = () => {
@@ -1456,8 +1695,6 @@ export function Workspace({ threadId }: { threadId?: string }) {
         retry = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 10_000))
       }
       events.onmessage = (event) => {
-        // Only the parts that changed since the last update (everything on connect); a missing
-        // key means unchanged, so its state isn't replaced and doesn't re-render anything.
         const data = JSON.parse(event.data) as {
           threads?: ThreadSummary[]
           projects?: ProjectSummary[]
@@ -1474,7 +1711,6 @@ export function Workspace({ threadId }: { threadId?: string }) {
         }
         if (data.projects) {
           latest.projects = data.projects
-          // Unchanged projects keep their objects (sidebar rows take them as props).
           const nextProjects = data.projects
           setProjects((current) => reuseItems(current, nextProjects, (project) => project.path))
         }
@@ -1483,7 +1719,6 @@ export function Workspace({ threadId }: { threadId?: string }) {
         if (data.appUpdate) setAppUpdate(data.appUpdate)
         if (data.providerUpdates) setProviderUpdates(data.providerUpdates)
         if (data.machineUpdates) setMachineUpdates(data.machineUpdates)
-        // Which tab, in any browser or profile, notifies and plays music.
         if (data.activeTab !== undefined) setServerTab(data.activeTab)
         if (data.ui) {
           setGroupBy(data.ui.groupBy)
@@ -1493,19 +1728,15 @@ export function Workspace({ threadId }: { threadId?: string }) {
           latest.threads = data.threads
           announce(threadEvents(statuses.current, data.threads), latest.projects)
           statuses.current = new Map(data.threads.map((item) => [item.id, item.status]))
-          // Unchanged threads keep their objects, so their sidebar rows don't re-render.
           const next = data.threads
           setThreads((current) => reuseItems(current, next))
         }
-        // A machine's open thread is followed by that machine's stream (the hub effect).
         if (remoteActive) {
           if (data.persistenceError) setError(data.persistenceError)
           return
         }
         let fromPatch = false
         if (data.threadPatch) {
-          // A patch applies to the thread this stream last sent; if that's missing (it can't
-          // be, but just in case), start over and get the whole thread again.
           const patched =
             latest.thread?.id === data.threadPatch.id
               ? applyThreadPatch(latest.thread, data.threadPatch)
@@ -1529,15 +1760,12 @@ export function Workspace({ threadId }: { threadId?: string }) {
           return
         }
         if (data.thread !== undefined) {
-          // A patched thread already kept every unchanged message and step as the same object
-          // (built on latest.thread), so skip reuseThread's JSON.stringify checks.
           const next = data.thread
             ? fromPatch
               ? data.thread
               : reuseThread(threadCache.current.get(data.thread.id), data.thread)
             : null
           if (next) threadCache.current.set(next.id, next)
-          // The next patch builds on this one, so its unchanged messages keep these objects.
           latest.thread = next
           setThread(next)
         }
@@ -1545,7 +1773,6 @@ export function Workspace({ threadId }: { threadId?: string }) {
       }
     }
     connect()
-    // Coming back to a tab whose stream was given up on reconnects right away.
     const onVisible = () => {
       if (document.visibilityState !== 'visible' || events?.readyState !== EventSource.CLOSED)
         return
@@ -1560,7 +1787,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
       events?.close()
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [activeId])
+  }, [activeId, useSseFallback])
   // The hub: the machines added under Settings → Machines, checked now and every minute. Offline
   // ones drop out of the sidebar until they answer again. A paired device (another computer, a
   // tablet) can't manage machines, so it asks machines/hub, which lists only the online ones by
@@ -1611,9 +1838,11 @@ export function Workspace({ threadId }: { threadId?: string }) {
       let retry: ReturnType<typeof setTimeout> | undefined
       let attempts = 0
       let stopped = false
+      let latestRemote: Thread | null = null
       const connect = () => {
+        latestRemote = null
         source = new EventSource(
-          `/api/m/${encodeURIComponent(machine.id)}/events${followed ? `?thread=${encodeURIComponent(followed)}` : ''}`,
+          `/api/m/${encodeURIComponent(machine.id)}/events?patch=1&append=1${followed ? `&thread=${encodeURIComponent(followed)}` : ''}`,
         )
         source.onopen = () => {
           attempts = 0
@@ -1628,6 +1857,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
             threads?: ThreadSummary[]
             projects?: ProjectSummary[]
             thread?: Thread | null
+            threadPatch?: ThreadPatch
           }
           const threadsHere = data.threads?.map((item) => hubSummary(machine, item))
           const projectsHere = data.projects?.map((item) => hubProject(machine, item))
@@ -1645,27 +1875,46 @@ export function Workspace({ threadId }: { threadId?: string }) {
                   threads: threadsHere
                     ? reuseItems(previous.threads, threadsHere)
                     : previous.threads,
-                  projects: projectsHere ?? previous.projects,
+                  projects: projectsHere
+                    ? reuseItems(previous.projects, projectsHere, (project) => project.path)
+                    : previous.projects,
                 },
               }
             })
-          if (followed && data.thread !== undefined) {
-            if (data.thread) {
-              const loaded = reuseThread(
-                threadCache.current.get(hubThread(machine, data.thread).id),
-                hubThread(machine, data.thread),
-              )
-              threadCache.current.set(loaded.id, loaded)
-              setThread(loaded)
-            } else if (
-              threadsHere &&
-              !threadsHere.some((item) => item.id === activeId) &&
-              !deleting.current.has(activeId ?? '')
-            ) {
-              // Deleted on the machine (or from another window): go home, like a local thread.
-              threadCache.current.delete(activeId ?? '')
-              notice.current = 'That thread was deleted.'
-              void navigate({ to: '/', replace: true })
+          if (followed) {
+            let fromPatch = false
+            if (data.threadPatch) {
+              const patched =
+                latestRemote?.id === data.threadPatch.id
+                  ? applyThreadPatch(latestRemote, data.threadPatch)
+                  : null
+              if (!patched) {
+                source?.close()
+                connect()
+                return
+              }
+              data.thread = patched
+              fromPatch = true
+            }
+            if (data.thread !== undefined) {
+              latestRemote = data.thread
+              if (data.thread) {
+                const wrapped = hubThread(machine, data.thread)
+                const loaded = fromPatch
+                  ? wrapped
+                  : reuseThread(threadCache.current.get(wrapped.id), wrapped)
+                threadCache.current.set(loaded.id, loaded)
+                setThread(loaded)
+              } else if (
+                threadsHere &&
+                !threadsHere.some((item) => item.id === activeId) &&
+                !deleting.current.has(activeId ?? '')
+              ) {
+                // Deleted on the machine (or from another window): go home, like a local thread.
+                threadCache.current.delete(activeId ?? '')
+                notice.current = 'That thread was deleted.'
+                void navigate({ to: '/', replace: true })
+              }
             }
           }
         }
@@ -3029,36 +3278,67 @@ export function Workspace({ threadId }: { threadId?: string }) {
   // Rebuilt only when the thread changes (not on every render), so the turn pieces handed to
   // memoized views keep their identity.
   const turns = useMemo(() => (thread ? buildTurns(thread) : []), [thread])
-  // This thread's sub-agents still at work, for the chip under the composer. The same array
-  // while they don't change, so the chip doesn't re-render as replies stream.
-  const liveSubAgentsJson = useMemo(
-    () =>
-      JSON.stringify(
-        (thread?.messages ?? []).flatMap((message) =>
-          (message.blocks ?? []).filter(
-            (block) =>
-              block.type === 'delegation' &&
-              (block.status === 'running' || block.status === 'waiting'),
-          ),
-        ),
-      ),
-    [thread?.messages],
-  )
-  const liveSubAgents = useMemo(
-    () => JSON.parse(liveSubAgentsJson) as DelegationBlock[],
-    [liveSubAgentsJson],
-  )
+  // This thread's sub-agents still at work, for the chip under the composer. Keeps the same
+  // array identity while unchanged without JSON.stringify/JSON.parse on every streaming tick.
+  const prevSubAgents = useRef<DelegationBlock[]>([])
+  const liveSubAgents = useMemo(() => {
+    const found: DelegationBlock[] = []
+    const msgs = thread?.messages
+    if (msgs) {
+      for (let i = 0; i < msgs.length; i++) {
+        const blocks = msgs[i]!.blocks
+        if (!blocks?.length) continue
+        for (let j = 0; j < blocks.length; j++) {
+          const block = blocks[j]!
+          if (
+            block.type === 'delegation' &&
+            (block.status === 'running' || block.status === 'waiting')
+          )
+            found.push(block)
+        }
+      }
+    }
+    const prev = prevSubAgents.current
+    if (prev.length === found.length) {
+      let same = true
+      for (let i = 0; i < found.length; i++) {
+        const a = prev[i]!
+        const b = found[i]!
+        if (
+          a !== b &&
+          (a.id !== b.id ||
+            a.status !== b.status ||
+            a.title !== b.title ||
+            a.step !== b.step ||
+            a.todos?.done !== b.todos?.done ||
+            a.todos?.total !== b.todos?.total ||
+            (a.files?.length ?? 0) !== (b.files?.length ?? 0) ||
+            (a.overlaps?.length ?? 0) !== (b.overlaps?.length ?? 0))
+        ) {
+          same = false
+          break
+        }
+      }
+      if (same) return prev
+    }
+    prevSubAgents.current = found
+    return found
+  }, [thread?.messages])
   // "Worked for 24s · done 2:00 PM" under the thread once its latest turn has ended.
   const lastTurn = turns.at(-1)
   const finished =
     thread && !isActive(thread.status) && lastTurn?.done && lastTurn.user
       ? finishLabel(lastTurn, lastTurn.endedAt === thread.completedAt ? thread.status : undefined)
       : undefined
-  // The preview steps through this thread's images (← / →).
-  useEffect(
-    () => setPreviewGallery(thread ? threadImages(thread.messages, apiBaseFor(thread.id)) : []),
-    [thread],
-  )
+  // The preview steps through this thread's images (← / →); skip updating when unchanged.
+  const prevGallery = useRef<string>('')
+  useEffect(() => {
+    const images = thread ? threadImages(thread.messages, apiBaseFor(thread.id)) : []
+    const sig = images.map((img) => img.src).join('\0')
+    if (sig === prevGallery.current) return
+    prevGallery.current = sig
+    setPreviewGallery(images)
+  }, [thread])
   shownThread.current = thread?.id
   // The drawn part: from the turn you'd scrolled back to, but at least the latest few.
   const place = thread ? places.current.get(thread.id) : undefined
@@ -3264,11 +3544,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
         showProject={showProject}
         projectName={showProject ? projectName(item.cwd) : ''}
         icons={projectIcons}
-        project={
-          showProject && projectIcons
-            ? projects.find((project) => project.path === item.cwd)
-            : undefined
-        }
+        project={showProject && projectIcons ? projectByPath.get(item.cwd) : undefined}
         selected={activeId === item.id}
         unread={unread.has(item.id)}
         picked={picked.has(item.id)}
@@ -3506,7 +3782,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
                         <ProjectAvatar
                           path={cwd}
                           name={projectName(cwd)}
-                          project={projects.find((project) => project.path === cwd)}
+                          project={projectByPath.get(cwd)}
                         />
                       ) : collapsed[cwd] ? (
                         <Folder size={14} />
@@ -3549,7 +3825,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
                         <ProjectAvatar
                           path={cwd}
                           name={projectName(cwd)}
-                          project={projects.find((project) => project.path === cwd)}
+                          project={projectByPath.get(cwd)}
                         />
                       ) : collapsed[cwd] ? (
                         <Folder size={14} />
@@ -3735,7 +4011,7 @@ export function Workspace({ threadId }: { threadId?: string }) {
                         <ProjectAvatar
                           path={thread.cwd}
                           name={folder ?? ''}
-                          project={projects.find((project) => project.path === thread.cwd)}
+                          project={projectByPath.get(thread.cwd)}
                         />
                       ) : (
                         <FolderOpen size={13} />

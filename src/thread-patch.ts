@@ -26,22 +26,32 @@ export type ThreadPatch = {
 const shapeOf = (message: Message) => JSON.stringify({ ...message, text: '' })
 
 type Activity = Thread['activities'][number]
-type MessageEntry =
+type TurnCheckpoint = NonNullable<Message['turn']>
+type TurnSnap =
+  | undefined
+  | string
   | {
-      ref: Message
-      json?: undefined
-      id: string
-      role: Message['role']
-      text: string
-      createdAt: string
-      queued: Message['queued']
-      unsent: Message['unsent']
-      rewindFailed: Message['rewindFailed']
-      answered: Message['answered']
-      provider: Message['provider']
-      endsReply: Message['endsReply']
+      fresh: TurnCheckpoint['fresh']
+      claudeResumeAt: TurnCheckpoint['claudeResumeAt']
+      claudePrompt: TurnCheckpoint['claudePrompt']
+      codexTurn: TurnCheckpoint['codexTurn']
     }
-  | { ref: Message; json: string }
+type MessageEntry = {
+  ref: Message
+  id: string
+  role: Message['role']
+  text: string
+  createdAt: string
+  queued: Message['queued']
+  unsent: Message['unsent']
+  rewindFailed: Message['rewindFailed']
+  answered: Message['answered']
+  provider: Message['provider']
+  endsReply: Message['endsReply']
+  turn: TurnSnap
+  // Serialized nested fields only (blocks, todos, attachments, report, handoff) — never text.
+  nestedJson?: string
+}
 type ActivityEntry =
   | {
       ref: Activity
@@ -61,19 +71,39 @@ type ActivityEntry =
   | { ref: Activity; json: string }
 
 const hasNestedMessage = (m: Message) =>
-  Boolean(m.blocks || m.todos || m.attachments || m.report || m.turn || m.handoff)
-const samePlainMessage = (a: Extract<MessageEntry, { json?: undefined }>, b: Message) =>
-  !hasNestedMessage(b) &&
+  Boolean(m.blocks || m.todos || m.attachments || m.report || m.handoff)
+const snapTurn = (turn: Message['turn']): TurnSnap => {
+  if (!turn || typeof turn === 'string') return turn
+  return {
+    fresh: turn.fresh,
+    claudeResumeAt: turn.claudeResumeAt,
+    claudePrompt: turn.claudePrompt,
+    codexTurn: turn.codexTurn,
+  }
+}
+const sameTurn = (a: TurnSnap, b: Message['turn']) => {
+  if (a === b) return true
+  if (!a || !b || typeof a === 'string' || typeof b === 'string') return false
+  return (
+    a.fresh === b.fresh &&
+    a.claudeResumeAt === b.claudeResumeAt &&
+    a.claudePrompt === b.claudePrompt &&
+    a.codexTurn === b.codexTurn
+  )
+}
+const nestedOf = (m: Message) =>
+  JSON.stringify([m.blocks, m.todos, m.attachments, m.report, m.handoff])
+const samePlainFields = (a: MessageEntry, b: Message) =>
   a.id === b.id &&
   a.role === b.role &&
-  a.text === b.text &&
   a.createdAt === b.createdAt &&
   a.queued === b.queued &&
   a.unsent === b.unsent &&
   a.rewindFailed === b.rewindFailed &&
   a.answered === b.answered &&
   a.provider === b.provider &&
-  a.endsReply === b.endsReply
+  a.endsReply === b.endsReply &&
+  sameTurn(a.turn, b.turn)
 const samePlainActivity = (a: Extract<ActivityEntry, { json?: undefined }>, b: Activity) =>
   !b.compact &&
   a.id === b.id &&
@@ -88,6 +118,19 @@ const samePlainActivity = (a: Extract<ActivityEntry, { json?: undefined }>, b: A
   a.status === b.status &&
   a.agent === b.agent
 
+export type ThreadRest = { rest: Rest; json: string }
+export const defaultRestOf = (thread: Thread): ThreadRest => {
+  const { messages: _m, activities: _a, ...rest } = thread
+  return { rest, json: JSON.stringify(rest) }
+}
+
+type SentMessage = {
+  // Plain messages compare scalar fields directly without serializing; nested ones use shapeOf.
+  plain?: MessageEntry
+  shape?: string
+  text: string
+}
+
 // What one tab was last sent, for the next diff.
 export class ThreadDiff {
   private started = false
@@ -97,17 +140,18 @@ export class ThreadDiff {
   private activities: ActivityEntry[] = []
   // Messages as last sent, by index, for appends: their shape and text. Only messages that
   // changed are kept (in practice the one streaming).
-  private sentMessages = new Map<number, { shape: string; text: string }>()
+  private sentMessages = new Map<number, SentMessage>()
   // stringify: how messages and steps are serialized; the server shares one cache between tabs
   // within an update, so each message is serialized once, not once per tab.
   // append: send messages that only grew as appends (the tab asked for them).
+  // restOf: extracts and serializes the non-list fields (shared across tabs in one notification).
   constructor(
     private stringify: (value: object) => string = JSON.stringify,
     private append = false,
+    private restOf: (thread: Thread) => ThreadRest = defaultRestOf,
   ) {}
 
   private snapMessage(m: Message): MessageEntry {
-    if (hasNestedMessage(m)) return { ref: m, json: this.stringify(m) }
     return {
       ref: m,
       id: m.id,
@@ -120,6 +164,8 @@ export class ThreadDiff {
       answered: m.answered,
       provider: m.provider,
       endsReply: m.endsReply,
+      turn: snapTurn(m.turn),
+      ...(hasNestedMessage(m) ? { nestedJson: nestedOf(m) } : {}),
     }
   }
   private snapActivity(a: Activity): ActivityEntry {
@@ -140,6 +186,18 @@ export class ThreadDiff {
     }
   }
 
+  // Seeds the diff with a thread the client already holds (e.g. a cache hit on WebSocket
+  // subscribe), so the next change goes out as a patch without resending the whole thread.
+  adopt(thread: Thread) {
+    const { json: restJson } = this.restOf(thread)
+    this.started = true
+    this.id = thread.id
+    this.rest = restJson
+    this.messages = thread.messages.map((item) => this.snapMessage(item))
+    this.activities = thread.activities.map((item) => this.snapActivity(item))
+    this.sentMessages.clear()
+  }
+
   // What to send this time: the whole thread (first time, or another thread), a patch, or
   // nothing when nothing changed.
   next(
@@ -151,8 +209,8 @@ export class ThreadDiff {
       this.id = undefined
       return send ? { thread: null } : undefined
     }
-    const { messages, activities, ...rest } = thread
-    const restJson = JSON.stringify(rest)
+    const { rest, json: restJson } = this.restOf(thread)
+    const { messages, activities } = thread
     if (!this.started || this.id !== thread.id) {
       this.started = true
       this.id = thread.id
@@ -177,74 +235,59 @@ export class ThreadDiff {
 
   private diffMessages(items: Message[]): ListPatch<Message> | undefined {
     const previous = this.messages
-    const changed: [number, Message][] = []
-    const next: MessageEntry[] = new Array(items.length)
-    for (let index = 0; index < items.length; index++) {
+    const len = items.length
+    const prevLen = previous.length
+    let changed: [number, Message][] | undefined
+    const sameLen = len === prevLen
+    const next = sameLen ? previous : new Array<MessageEntry>(len)
+    for (let index = 0; index < len; index++) {
       const item = items[index]!
-      const prev = previous[index]
-      if (prev) {
-        if (prev.json === undefined) {
-          if (prev.ref === item) {
-            if (samePlainMessage(prev, item)) {
-              next[index] = prev
-              continue
-            }
-            changed.push([index, item])
-            next[index] = this.snapMessage(item)
-            continue
-          }
-          if (this.stringify(prev.ref) === this.stringify(item)) {
-            next[index] = this.snapMessage(item)
-            continue
-          }
-        } else if (this.stringify(item) === prev.json) {
-          next[index] = prev
+      const prev = index < prevLen ? previous[index] : undefined
+      if (prev && prev.text === item.text && samePlainFields(prev, item)) {
+        const nested = hasNestedMessage(item)
+        if (!nested && prev.nestedJson === undefined) {
+          if (!sameLen) next[index] = prev
+          continue
+        }
+        if (nested && prev.nestedJson !== undefined && nestedOf(item) === prev.nestedJson) {
+          if (!sameLen) next[index] = prev
           continue
         }
       }
-      changed.push([index, item])
+      ;(changed ??= []).push([index, item])
       next[index] = this.snapMessage(item)
     }
-    this.messages = next
-    return changed.length || items.length !== previous.length
-      ? { count: items.length, changed }
-      : undefined
+    if (!sameLen) this.messages = next
+    return changed || !sameLen ? { count: len, changed: changed ?? [] } : undefined
   }
 
   private diffActivities(items: Activity[]): ListPatch<Activity> | undefined {
     const previous = this.activities
-    const changed: [number, Activity][] = []
-    const next: ActivityEntry[] = new Array(items.length)
-    for (let index = 0; index < items.length; index++) {
+    const len = items.length
+    const prevLen = previous.length
+    if (len === 0 && prevLen === 0) return undefined
+    let changed: [number, Activity][] | undefined
+    const sameLen = len === prevLen
+    const next = sameLen ? previous : new Array<ActivityEntry>(len)
+    for (let index = 0; index < len; index++) {
       const item = items[index]!
-      const prev = previous[index]
+      const prev = index < prevLen ? previous[index] : undefined
       if (prev) {
         if (prev.json === undefined) {
-          if (prev.ref === item) {
-            if (samePlainActivity(prev, item)) {
-              next[index] = prev
-              continue
-            }
-            changed.push([index, item])
-            next[index] = this.snapActivity(item)
-            continue
-          }
-          if (this.stringify(prev.ref) === this.stringify(item)) {
-            next[index] = this.snapActivity(item)
+          if (samePlainActivity(prev, item)) {
+            if (!sameLen) next[index] = prev
             continue
           }
         } else if (this.stringify(item) === prev.json) {
-          next[index] = prev
+          if (!sameLen) next[index] = prev
           continue
         }
       }
-      changed.push([index, item])
+      ;(changed ??= []).push([index, item])
       next[index] = this.snapActivity(item)
     }
-    this.activities = next
-    return changed.length || items.length !== previous.length
-      ? { count: items.length, changed }
-      : undefined
+    if (!sameLen) this.activities = next
+    return changed || !sameLen ? { count: len, changed: changed ?? [] } : undefined
   }
 
   // Changed messages that only grew since they were last sent go as appends instead of whole.
@@ -257,12 +300,32 @@ export class ThreadDiff {
     for (const entry of patch.changed) {
       const [index, message] = entry
       const text = message.text ?? ''
-      const shape = shapeOf(message)
       const sent = this.sentMessages.get(index)
-      if (sent && sent.shape === shape && text.startsWith(sent.text))
-        appended.push([index, sent.text.length, text.slice(sent.text.length)])
-      else changed.push(entry)
-      this.sentMessages.set(index, { shape, text })
+      if (!hasNestedMessage(message)) {
+        if (
+          sent?.plain &&
+          samePlainFields(sent.plain, message) &&
+          text.length >= sent.text.length &&
+          text.startsWith(sent.text)
+        ) {
+          appended.push([index, sent.text.length, text.slice(sent.text.length)])
+        } else {
+          changed.push(entry)
+        }
+        this.sentMessages.set(index, { plain: this.messages[index]!, text })
+      } else {
+        const shape = shapeOf(message)
+        if (
+          sent?.shape === shape &&
+          text.length >= sent.text.length &&
+          text.startsWith(sent.text)
+        ) {
+          appended.push([index, sent.text.length, text.slice(sent.text.length)])
+        } else {
+          changed.push(entry)
+        }
+        this.sentMessages.set(index, { shape, text })
+      }
     }
     patch.changed = changed
     if (appended.length) patch.appended = appended

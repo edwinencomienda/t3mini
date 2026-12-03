@@ -18,6 +18,7 @@ import {
   type Project,
   type ProjectSummary,
   type Provider,
+  type ProviderHealth,
   type Thread,
   type ThreadSummary,
 } from '../types'
@@ -140,42 +141,282 @@ const exec = promisify(execFile)
 const maxDiffFiles = 200
 const maxDiffLines = 3000
 const desc = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0)
+
+type ThreadMeta = {
+  len: number
+  createdAt: string
+  lastUserIdx: number
+  lastUserRef?: Message
+  lastUserCreatedAt: string
+  previewIdx: number
+  previewRef?: Message
+  previewText?: string
+  previewQueued?: boolean
+  previewUnsent?: boolean
+  previewReport?: unknown
+  lastMessageAt: string
+  preview?: string
+}
+const threadMetaCache = new WeakMap<Thread, ThreadMeta>()
+function threadMeta(thread: Thread): ThreadMeta {
+  const msgs = thread.messages
+  const len = msgs.length
+  const cached = threadMetaCache.get(thread)
+  if (cached && cached.createdAt === thread.createdAt && len >= cached.len) {
+    let valid = true
+    if (cached.lastUserIdx >= 0) {
+      const m = msgs[cached.lastUserIdx]
+      if (
+        !m ||
+        m !== cached.lastUserRef ||
+        m.role !== 'user' ||
+        m.createdAt !== cached.lastUserCreatedAt
+      )
+        valid = false
+    }
+    if (valid && cached.previewIdx >= 0) {
+      const m = msgs[cached.previewIdx]
+      if (
+        !m ||
+        m !== cached.previewRef ||
+        m.role !== 'user' ||
+        m.text !== cached.previewText ||
+        m.queued !== cached.previewQueued ||
+        m.unsent !== cached.previewUnsent ||
+        m.report !== cached.previewReport
+      )
+        valid = false
+    }
+    if (valid) {
+      // Only check messages appended since last check (usually 0 or 1 assistant message).
+      for (let i = cached.len; i < len; i++) {
+        if (msgs[i]!.role === 'user') {
+          valid = false
+          break
+        }
+      }
+    }
+    if (valid) {
+      cached.len = len
+      return cached
+    }
+  }
+  let lastUserIdx = -1
+  let lastUserRef: Message | undefined
+  let lastMessageAt = thread.createdAt
+  let previewIdx = -1
+  let previewRef: Message | undefined
+  let preview: string | undefined
+  for (let index = len - 1; index >= 0; index--) {
+    const message = msgs[index]!
+    if (message.role !== 'user') continue
+    if (lastUserIdx < 0) {
+      lastUserIdx = index
+      lastUserRef = message
+      lastMessageAt = message.createdAt
+    }
+    if (previewIdx < 0 && !message.report && !message.queued && !message.unsent) {
+      const text = message.text?.replace(/\s+/g, ' ').trim()
+      if (text) {
+        previewIdx = index
+        previewRef = message
+        preview = text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : text
+        break
+      }
+    }
+  }
+  const meta: ThreadMeta = {
+    len,
+    createdAt: thread.createdAt,
+    lastUserIdx,
+    lastUserRef,
+    lastUserCreatedAt: lastMessageAt,
+    previewIdx,
+    previewRef,
+    previewText: previewRef?.text,
+    previewQueued: previewRef?.queued,
+    previewUnsent: previewRef?.unsent,
+    previewReport: previewRef?.report,
+    lastMessageAt,
+    preview,
+  }
+  threadMetaCache.set(thread, meta)
+  return meta
+}
 function lastMessageAt(thread: Thread) {
-  for (let index = thread.messages.length - 1; index >= 0; index--)
-    if (thread.messages[index]!.role === 'user') return thread.messages[index]!.createdAt
-  return thread.createdAt
+  return threadMeta(thread).lastMessageAt
 }
 function threadPreview(thread: Thread) {
-  for (let index = thread.messages.length - 1; index >= 0; index--) {
-    const message = thread.messages[index]!
-    if (message.role !== 'user' || message.report || message.queued || message.unsent) continue
-    const text = message.text?.replace(/\s+/g, ' ').trim()
-    if (text) return text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : text
+  return threadMeta(thread).preview
+}
+// Compact per-thread ASCII n-gram Bloom filter for fast conversation search: 512 bytes (4096 bits)
+// for 3-grams and 64 bytes (512 bits) for 2-grams (~576 bytes per thread, zero false negatives for
+// ASCII queries, skips ~99% of non-matching threads before running the regex).
+type SearchFilter = {
+  trigrams: Uint32Array
+  bigrams: Uint32Array
+  msgCount: number
+  lastRef?: Message
+  lastLen: number
+}
+const searchFilterCache = new WeakMap<Thread, SearchFilter>()
+function indexTextIntoFilter(filter: SearchFilter, text: string, startAt = 0) {
+  const len = text.length
+  if (len < 2) return
+  const from = startAt > 2 ? startAt - 2 : 0
+  const { bigrams, trigrams } = filter
+  let c0 = 0
+  let c1 = 0
+  for (let i = from; i < len; i++) {
+    let c = text.charCodeAt(i)
+    if (c >= 65 && c <= 90) c |= 32
+    if (i > from) {
+      const h2 = ((c1 * 31) ^ c) & 511
+      bigrams[h2 >>> 5]! |= 1 << (h2 & 31)
+      if (i > from + 1) {
+        const h3 = Math.imul((c0 << 14) ^ (c1 << 7) ^ c, 2654435761) >>> 20
+        trigrams[h3 >>> 5]! |= 1 << (h3 & 31)
+      }
+    }
+    c0 = c1
+    c1 = c
   }
 }
-const summary = (thread: Thread): ThreadSummary => ({
-  id: thread.id,
-  title: thread.title,
-  provider: thread.provider,
-  cwd: thread.cwd,
-  status: thread.status,
-  updatedAt: thread.updatedAt,
-  lastMessageAt: lastMessageAt(thread),
-  preview: threadPreview(thread),
-  ...(thread.unread ? { unread: true } : {}),
-  ...(thread.worktree ? { worktreeBranch: thread.worktree.branch } : {}),
-  ...(thread.parentId ? { parentId: thread.parentId } : {}),
-  ...(thread.chat ? { chat: true } : {}),
-  ...(thread.status === 'waiting'
-    ? {
-        waitingFor: thread.approvals.some((item) => item.secret)
-          ? ('secret' as const)
-          : thread.approvals.some((item) => item.questions?.length)
-            ? ('question' as const)
-            : ('approval' as const),
+function searchFilterFor(thread: Thread): SearchFilter {
+  const msgs = thread.messages
+  const len = msgs.length
+  const last = len ? msgs[len - 1] : undefined
+  const lastLen = last ? last.text.length : 0
+  let filter = searchFilterCache.get(thread)
+  if (filter) {
+    if (filter.msgCount === len && filter.lastRef === last && filter.lastLen === lastLen) {
+      return filter
+    }
+    // Incremental fast path: only new text appended to the last message, or new messages pushed.
+    if (
+      len >= filter.msgCount &&
+      (filter.msgCount === 0 || msgs[filter.msgCount - 1] === filter.lastRef)
+    ) {
+      if (filter.msgCount > 0) {
+        const prevLast = msgs[filter.msgCount - 1]!
+        if (prevLast.text.length > filter.lastLen) {
+          indexTextIntoFilter(filter, prevLast.text, filter.lastLen)
+        } else if (prevLast.text.length < filter.lastLen) {
+          // Shrunk: rebuild cleanly.
+          filter = undefined
+        }
       }
-    : {}),
-})
+      if (filter) {
+        for (let i = filter.msgCount; i < len; i++) indexTextIntoFilter(filter, msgs[i]!.text, 0)
+        filter.msgCount = len
+        filter.lastRef = last
+        filter.lastLen = lastLen
+        return filter
+      }
+    }
+  }
+  filter = {
+    trigrams: new Uint32Array(128),
+    bigrams: new Uint32Array(16),
+    msgCount: len,
+    lastRef: last,
+    lastLen,
+  }
+  for (let i = 0; i < len; i++) indexTextIntoFilter(filter, msgs[i]!.text, 0)
+  searchFilterCache.set(thread, filter)
+  return filter
+}
+function compileQueryBits(
+  lower: string,
+): { isBigram: boolean; words: Int32Array; masks: Int32Array } | null {
+  const len = lower.length
+  for (let i = 0; i < len; i++) if (lower.charCodeAt(i) >= 128) return null
+  if (len === 2) {
+    const h2 = ((lower.charCodeAt(0) * 31) ^ lower.charCodeAt(1)) & 511
+    return { isBigram: true, words: Int32Array.of(h2 >>> 5), masks: Int32Array.of(1 << (h2 & 31)) }
+  }
+  // Merge bits sharing the same 32-bit word so matching checks at most a few words.
+  const byWord = new Map<number, number>()
+  for (let i = 2; i < len; i++) {
+    const h3 =
+      Math.imul(
+        (lower.charCodeAt(i - 2) << 14) ^ (lower.charCodeAt(i - 1) << 7) ^ lower.charCodeAt(i),
+        2654435761,
+      ) >>> 20
+    const word = h3 >>> 5
+    byWord.set(word, (byWord.get(word) ?? 0) | (1 << (h3 & 31)))
+  }
+  const words = new Int32Array(byWord.size)
+  const masks = new Int32Array(byWord.size)
+  let idx = 0
+  for (const [w, m] of byWord) {
+    words[idx] = w
+    masks[idx] = m
+    idx++
+  }
+  return { isBigram: false, words, masks }
+}
+function filterMayMatch(
+  filter: SearchFilter,
+  query: { isBigram: boolean; words: Int32Array; masks: Int32Array },
+): boolean {
+  const arr = query.isBigram ? filter.bigrams : filter.trigrams
+  const { words, masks } = query
+  for (let i = 0; i < words.length; i++) {
+    const mask = masks[i]!
+    if ((arr[words[i]!]! & mask) !== mask) return false
+  }
+  return true
+}
+const sameSummaryExceptUpdatedAt = (a: ThreadSummary, b: ThreadSummary) =>
+  a.id === b.id &&
+  a.title === b.title &&
+  a.provider === b.provider &&
+  a.cwd === b.cwd &&
+  a.status === b.status &&
+  a.lastMessageAt === b.lastMessageAt &&
+  a.preview === b.preview &&
+  a.unread === b.unread &&
+  a.worktreeBranch === b.worktreeBranch &&
+  a.parentId === b.parentId &&
+  a.chat === b.chat &&
+  a.waitingFor === b.waitingFor
+const sameProjectSummary = (a: ProjectSummary, b: ProjectSummary) =>
+  a.path === b.path &&
+  a.name === b.name &&
+  a.lastActiveAt === b.lastActiveAt &&
+  a.addedAt === b.addedAt &&
+  a.threadCount === b.threadCount &&
+  a.icon === b.icon &&
+  a.avatar === b.avatar &&
+  a.image === b.image &&
+  a.chats === b.chats
+const summary = (thread: Thread): ThreadSummary => {
+  const meta = threadMeta(thread)
+  return {
+    id: thread.id,
+    title: thread.title,
+    provider: thread.provider,
+    cwd: thread.cwd,
+    status: thread.status,
+    updatedAt: thread.updatedAt,
+    lastMessageAt: meta.lastMessageAt,
+    preview: meta.preview,
+    ...(thread.unread ? { unread: true } : {}),
+    ...(thread.worktree ? { worktreeBranch: thread.worktree.branch } : {}),
+    ...(thread.parentId ? { parentId: thread.parentId } : {}),
+    ...(thread.chat ? { chat: true } : {}),
+    ...(thread.status === 'waiting'
+      ? {
+          waitingFor: thread.approvals.some((item) => item.secret)
+            ? ('secret' as const)
+            : thread.approvals.some((item) => item.questions?.length)
+              ? ('question' as const)
+              : ('approval' as const),
+        }
+      : {}),
+  }
+}
 // Orchestration limits: helpers running at once per lead, and turns a lead may start on its own
 // from helper reports before you write again (so reports and replies can't loop forever).
 const maxRunningHelpers = 5
@@ -289,13 +530,43 @@ export class AgentService {
   private persistenceError?: string
   readonly icons: ProjectIcons
   // Open tabs everywhere, to pick the one that notifies (see tabs.ts).
-  readonly tabs = new TabRegistry(() => this.notify())
+  readonly tabs = new TabRegistry(() => this.notify(false))
   // Other machines' threads, followed by this server (hub-watch.ts); set by getService().
   hub?: HubWatch
   // View settings shared by every browser (Group by…).
   readonly ui: UiStore
   // How often agents check UI changes in the browser (Settings → Agents).
   readonly browserStats: BrowserStats
+  // Cached sidebar list & shape version: a streaming reply only changes updatedAt, leaving
+  // listShapeVersion unchanged so ListPacer skips serializing the list without running a regex.
+  private listMemo?: { version: number; items: ThreadSummary[] }
+  private prevList: ThreadSummary[] = []
+  private prevListById = new Map<string, ThreadSummary>()
+  private prevListOrder: Thread[] = []
+  listShapeVersion = 0
+  // Cached projects list: keeps the same array reference while nothing changed, so live updates
+  // skip serializing it by reference equality.
+  private projectsMemo?: { version: number; items: ProjectSummary[] }
+  private prevProjects: ProjectSummary[] = []
+  private projectsEpoch = 0
+  private lastProjectsEpoch = -1
+  private lastProjectsShape = -1
+  // Cached threads ordered newest-first (by lastMessageAt) for searchMessages early exit.
+  private orderedMemo?: { count: number; threads: Thread[] }
+  // Per-thread revision counters for WebSocket subscribe cache validation (O(1) unchanged check).
+  private revCounter = 0
+  private globalRev = 0
+  private threadRevs = new Map<string, number>()
+  // Cached provider CLI / VS Code availability for /api/bootstrap (30s TTL, keyed by paths).
+  private envCache?: {
+    key: string
+    at: number
+    data: { codex: ProviderHealth; claude: ProviderHealth; vscode: boolean }
+  }
+  private envPending?: {
+    key: string
+    promise: Promise<{ codex: ProviderHealth; claude: ProviderHealth; vscode: boolean }>
+  }
   constructor(
     readonly store: ThreadStore,
     private runners: Record<Provider, Runner> = { codex: runCodex, claude: runClaude },
@@ -312,11 +583,14 @@ export class AgentService {
     this.browsers.allowPublic = () => this.ui.settings.browserPublic === true
     this.browserStats = new BrowserStats(join(dirname(store.path), 'browser-stats.json'))
     // Project icons for the sidebar avatars, looked up in the background.
-    this.icons = new ProjectIcons(() => this.notify())
+    this.icons = new ProjectIcons(() => {
+      this.projectsEpoch++
+      this.notify(false)
+    })
     // Process status changes (started, URL found, exited) go out with the live updates.
-    processes.subscribe(() => this.notify())
+    processes.subscribe(() => this.notify(false))
     // An agent's browser opening, moving to another page, or closing shows in its chip.
-    browsers.subscribe(() => this.notify())
+    browsers.subscribe(() => this.notify(false))
   }
   async upload(input: unknown) {
     try {
@@ -331,27 +605,121 @@ export class AgentService {
   // A lead with sub-agents at work shows as working (so restarts and the installer wait for
   // them too).
   list() {
-    const waiting = new Map<string, ThreadSummary['waitingFor']>()
-    const working = new Set<string>()
+    if (this.listMemo && this.listMemo.version === this.version) return this.listMemo.items
+    let waiting: Map<string, ThreadSummary['waitingFor']> | undefined
+    let working: Set<string> | undefined
+    let nonDelegateCount = 0
     for (const thread of this.store.threads.values()) {
-      if (!thread.delegateOf) continue
-      if (isActive(thread.status) || this.runs.has(thread.id)) working.add(thread.delegateOf)
+      if (!thread.delegateOf) {
+        nonDelegateCount++
+        continue
+      }
+      if (isActive(thread.status) || this.runs.has(thread.id))
+        (working ??= new Set()).add(thread.delegateOf)
       if (thread.status === 'waiting')
-        waiting.set(
+        (waiting ??= new Map()).set(
           thread.delegateOf,
           thread.approvals.some((item) => item.questions?.length) ? 'question' : 'approval',
         )
     }
-    return this.listed()
-      .map((thread) => {
-        let item = summary(thread)
-        if (working.has(thread.id) && !isActive(item.status)) item = { ...item, status: 'working' }
-        const delegated = waiting.get(thread.id)
-        if (delegated && !item.waitingFor)
-          item = { ...item, status: 'waiting', waitingFor: delegated }
-        return item
-      })
-      .sort((a, b) => desc(a.lastMessageAt, b.lastMessageAt))
+    const prev = this.prevList
+    const prevOrder = this.prevListOrder
+    // Fast path: when no thread was added/removed and there are no active delegates, check each
+    // thread in the previous sorted order without allocating summaries, sorting, or rebuilding Map.
+    if (nonDelegateCount === prevOrder.length && prevOrder.length > 0 && !working && !waiting) {
+      let sameOrder = true
+      let identical = true
+      let shapeChanged = false
+      let items: ThreadSummary[] | undefined
+      for (let i = 0; i < prevOrder.length; i++) {
+        const thread = prevOrder[i]!
+        const old = prev[i]!
+        if (this.store.threads.get(old.id) !== thread || thread.delegateOf) {
+          sameOrder = false
+          break
+        }
+        const meta = threadMeta(thread)
+        if (meta.lastMessageAt !== old.lastMessageAt) {
+          sameOrder = false
+          break
+        }
+        const waitFor =
+          thread.status === 'waiting'
+            ? thread.approvals.some((item) => item.secret)
+              ? ('secret' as const)
+              : thread.approvals.some((item) => item.questions?.length)
+                ? ('question' as const)
+                : ('approval' as const)
+            : undefined
+        const sameShape =
+          thread.title === old.title &&
+          thread.provider === old.provider &&
+          thread.cwd === old.cwd &&
+          thread.status === old.status &&
+          meta.preview === old.preview &&
+          Boolean(thread.unread) === Boolean(old.unread) &&
+          thread.worktree?.branch === old.worktreeBranch &&
+          thread.parentId === old.parentId &&
+          Boolean(thread.chat) === Boolean(old.chat) &&
+          waitFor === old.waitingFor
+        if (sameShape && thread.updatedAt === old.updatedAt) continue
+        identical = false
+        if (!sameShape) shapeChanged = true
+        if (!items) items = prev.slice()
+        const fresh = summary(thread)
+        items[i] = fresh
+        this.prevListById.set(fresh.id, fresh)
+      }
+      if (sameOrder) {
+        if (shapeChanged) this.listShapeVersion++
+        const result = identical ? prev : items!
+        if (!identical) this.prevList = result
+        this.listMemo = { version: this.version, items: result }
+        return result
+      }
+    }
+    const ordered: Thread[] = []
+    const items: ThreadSummary[] = []
+    for (const thread of this.store.threads.values()) {
+      if (thread.delegateOf) continue
+      ordered.push(thread)
+      let item = summary(thread)
+      if (working?.has(thread.id) && !isActive(item.status)) item = { ...item, status: 'working' }
+      const delegated = waiting?.get(thread.id)
+      if (delegated && !item.waitingFor)
+        item = { ...item, status: 'waiting', waitingFor: delegated }
+      const old = this.prevListById.get(item.id)
+      if (old && old.updatedAt === item.updatedAt && sameSummaryExceptUpdatedAt(old, item))
+        items.push(old)
+      else items.push(item)
+    }
+    const paired = items.map((item, index) => ({ item, thread: ordered[index]! }))
+    paired.sort((a, b) => desc(a.item.lastMessageAt, b.item.lastMessageAt))
+    const sortedItems = paired.map((entry) => entry.item)
+    const sortedOrder = paired.map((entry) => entry.thread)
+    let identical = sortedItems.length === prev.length
+    let shapeChanged = !identical
+    if (identical) {
+      for (let i = 0; i < sortedItems.length; i++) {
+        const a = sortedItems[i]!
+        const b = prev[i]!
+        if (a === b) continue
+        identical = false
+        if (!sameSummaryExceptUpdatedAt(a, b)) {
+          shapeChanged = true
+          break
+        }
+      }
+    }
+    if (shapeChanged) this.listShapeVersion++
+    const result = identical ? prev : sortedItems
+    this.prevListOrder = sortedOrder
+    if (!identical) {
+      this.prevList = result
+      this.prevListById = new Map(result.map((item) => [item.id, item]))
+    }
+    this.listMemo = { version: this.version, items: result }
+    return result
   }
   private listed() {
     return [...this.store.threads.values()].filter((thread) => !thread.delegateOf)
@@ -359,15 +727,32 @@ export class AgentService {
   // Every thread with an agent at work, sub-agents included (restarts and agent updates wait
   // for these).
   busy(provider?: Provider) {
-    return [...this.store.threads.values()].some(
-      (thread) =>
+    for (const thread of this.store.threads.values()) {
+      if (
         (isActive(thread.status) || this.runs.has(thread.id)) &&
-        (!provider || thread.provider === provider),
-    )
+        (!provider || thread.provider === provider)
+      )
+        return true
+    }
+    return false
   }
   // Saved projects plus any folder that has threads, ordered by your most recent message
   // (or when the project was added), not by agent activity.
   projects(): ProjectSummary[] {
+    if (this.projectsMemo && this.projectsMemo.version === this.version)
+      return this.projectsMemo.items
+    // Fast path: if list() was already checked at this version and neither the thread list's
+    // shape (cwd, lastMessageAt, count, chat) nor projectStore/icons changed, projects can't have
+    // changed either.
+    if (
+      this.listMemo &&
+      this.listMemo.version === this.version &&
+      this.lastProjectsEpoch === this.projectsEpoch &&
+      this.lastProjectsShape === this.listShapeVersion
+    ) {
+      this.projectsMemo = { version: this.version, items: this.prevProjects }
+      return this.prevProjects
+    }
     const projects = new Map<string, ProjectSummary>()
     for (const project of this.projectStore.projects.values())
       projects.set(project.path, {
@@ -404,7 +789,23 @@ export class AgentService {
       if (thread.chat) Object.assign(project, { chats: true, name: 'No project' })
     }
     for (const project of projects.values()) if (this.icons.known(project.path)) project.icon = true
-    return [...projects.values()].sort((a, b) => desc(a.lastActiveAt, b.lastActiveAt))
+    const items = [...projects.values()].sort((a, b) => desc(a.lastActiveAt, b.lastActiveAt))
+    const prev = this.prevProjects
+    let identical = items.length === prev.length
+    if (identical) {
+      for (let i = 0; i < items.length; i++) {
+        if (!sameProjectSummary(items[i]!, prev[i]!)) {
+          identical = false
+          break
+        }
+      }
+    }
+    const result = identical ? prev : items
+    if (!identical) this.prevProjects = result
+    this.lastProjectsEpoch = this.projectsEpoch
+    this.lastProjectsShape = this.listShapeVersion
+    this.projectsMemo = { version: this.version, items: result }
+    return result
   }
   // A saved project keeps its place in the sidebar after its threads are deleted: it remembers
   // the deleted thread's latest message as its own last activity. Best effort.
@@ -413,6 +814,7 @@ export class AgentService {
     const sentAt = lastMessageAt(thread)
     if (!project || sentAt <= (project.lastActiveAt ?? project.addedAt)) return
     project.lastActiveAt = sentAt
+    this.projectsEpoch++
     try {
       await this.projectStore.save()
     } catch {
@@ -432,15 +834,15 @@ export class AgentService {
   // a window reads it when it starts the music.
   async updateUi(input: unknown) {
     const change = uiChange.parse(input)
-    const previous = { ...this.ui.settings }
-    Object.assign(this.ui.settings, change)
+    const previous = this.ui.settings
+    this.ui.settings = Object.assign({ ...previous }, change)
     try {
       await this.ui.save()
     } catch {
       this.ui.settings = previous
       throw new HttpError(500, 'Could not save the setting.')
     }
-    if (Object.keys(change).some((key) => key !== 'musicPosition')) this.notify()
+    if (Object.keys(change).some((key) => key !== 'musicPosition')) this.notify(false)
     return this.ui.settings
   }
   async addProject(input: unknown) {
@@ -459,13 +861,15 @@ export class AgentService {
     const added = !this.projectStore.projects.has(path)
     if (added) {
       this.projectStore.projects.set(path, { path, addedAt: new Date().toISOString() })
+      this.projectsEpoch++
       try {
         await this.projectStore.save()
       } catch {
         this.projectStore.projects.delete(path)
+        this.projectsEpoch++
         throw new HttpError(500, 'Could not save the project.')
       }
-      this.notify()
+      this.notify(false)
     }
     return { project: this.projects().find((project) => project.path === path)!, added }
   }
@@ -511,9 +915,40 @@ export class AgentService {
   // Threads whose messages mention the query (case-insensitive), newest first, one match per
   // thread (its latest mention), with a short excerpt around it. For the command palette's "In
   // messages" results and the sidebar's search (which asks for more with `limit`).
-  // Kept cheap: one native case-insensitive regex per message (no lowercased copies of every
-  // message), only the excerpt is cut and cleaned, and while you type a longer query only
-  // rescans the threads the shorter one matched (unless something changed in between).
+  // Kept fast and light: threads are scanned newest-first so common queries stop at `limit`,
+  // a compact 576-byte per-thread ASCII n-gram Bloom filter skips ~99% of non-matching threads
+  // before running the native case-insensitive regex, and while you type a longer query only
+  // rescans the threads the shorter one matched (unless truncated or something changed).
+  private orderedThreads(): Thread[] {
+    const memo = this.orderedMemo
+    if (memo && memo.count === this.store.threads.size) {
+      // Verify the cached newest-first order is still valid in O(n) (avoids O(n log n) re-sort
+      // on every version bump when no thread's lastMessageAt order changed).
+      const list = memo.threads
+      let ordered = true
+      let prevAt = list.length ? lastMessageAt(list[0]!) : ''
+      if (list.length && this.store.threads.get(list[0]!.id) !== list[0]) ordered = false
+      for (let i = 1; ordered && i < list.length; i++) {
+        const thread = list[i]!
+        if (this.store.threads.get(thread.id) !== thread) {
+          ordered = false
+          break
+        }
+        const at = lastMessageAt(thread)
+        if (at > prevAt) {
+          ordered = false
+          break
+        }
+        prevAt = at
+      }
+      if (ordered) return list
+    }
+    const threads = [...this.store.threads.values()].sort((a, b) =>
+      desc(lastMessageAt(a), lastMessageAt(b)),
+    )
+    this.orderedMemo = { count: this.store.threads.size, threads }
+    return threads
+  }
   searchMessages(input: unknown, limitInput?: unknown): MessageMatch[] {
     const query = z.string().trim().min(2).max(200).parse(input)
     const limit = z.coerce
@@ -525,46 +960,57 @@ export class AgentService {
       .parse(limitInput ?? 20)
     const lower = query.toLowerCase()
     const last = this.lastSearch
-    const candidates =
-      last && last.version === this.version && lower.includes(last.query)
-        ? [...last.ids].flatMap((id) => this.store.threads.get(id) ?? [])
-        : this.store.threads.values()
+    const narrowing = Boolean(
+      last && !last.truncated && last.version === this.version && lower.includes(last.query),
+    )
+    const candidates = narrowing
+      ? last!.ids.flatMap((id) => this.store.threads.get(id) ?? [])
+      : this.orderedThreads()
+    const queryBits = compileQueryBits(lower)
     const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
-    const found: { thread: Thread; message: Message; at: number; sentAt: string }[] = []
-    for (const thread of candidates) {
-      for (let index = thread.messages.length - 1; index >= 0; index--) {
-        const message = thread.messages[index]!
+    const found: { thread: Thread; message: Message; at: number }[] = []
+    let truncated = false
+    for (let i = 0; i < candidates.length; i++) {
+      const thread = candidates[i]!
+      if (queryBits && !filterMayMatch(searchFilterFor(thread), queryBits)) continue
+      const msgs = thread.messages
+      for (let index = msgs.length - 1; index >= 0; index--) {
+        const message = msgs[index]!
         const at = message.text.search(pattern)
         if (at < 0) continue
-        found.push({ thread, message, at, sentAt: lastMessageAt(thread) })
+        found.push({ thread, message, at })
+        break
+      }
+      if (found.length >= limit) {
+        if (i + 1 < candidates.length) truncated = true
         break
       }
     }
     this.lastSearch = {
       query: lower,
       version: this.version,
-      ids: new Set(found.map((item) => item.thread.id)),
+      truncated,
+      ids: found.map((item) => item.thread.id),
     }
-    return found
-      .sort((a, b) => desc(a.sentAt, b.sentAt))
-      .slice(0, limit)
-      .map(({ thread, message, at }) => {
-        const { text } = message
-        const start = Math.max(0, at - 60)
-        const end = Math.min(text.length, at + query.length + 80)
-        const excerpt = text.slice(start, end).replace(/\s+/g, ' ')
-        return {
-          threadId: thread.id,
-          messageId: message.id,
-          title: thread.title,
-          cwd: thread.cwd,
-          role: message.role,
-          snippet: `${start ? '…' : ''}${excerpt}${end < text.length ? '…' : ''}`,
-        }
-      })
+    return found.map(({ thread, message, at }) => {
+      const { text } = message
+      const start = Math.max(0, at - 60)
+      const end = Math.min(text.length, at + query.length + 80)
+      const excerpt = text.slice(start, end).replace(/\s+/g, ' ')
+      return {
+        threadId: thread.id,
+        messageId: message.id,
+        title: thread.title,
+        cwd: thread.cwd,
+        role: message.role,
+        snippet: `${start ? '…' : ''}${excerpt}${end < text.length ? '…' : ''}`,
+      }
+    })
   }
-  // The last search's matching threads, so typing more letters narrows instead of rescanning.
-  private lastSearch: { query: string; version: number; ids: Set<string> } | undefined
+  // The last search's matching threads (in newest-first order), so typing more letters narrows
+  // instead of rescanning.
+  private lastSearch:
+    { query: string; version: number; truncated: boolean; ids: string[] } | undefined
   // Changes the name shown for a project; an empty name goes back to the folder name. Only the
   // label changes: the folder, its path, and its threads stay as they are.
   async renameProject(input: unknown) {
@@ -603,14 +1049,16 @@ export class AgentService {
     const previous = { ...project }
     change(project)
     this.projectStore.projects.set(path, project)
+    this.projectsEpoch++
     try {
       await this.projectStore.save()
     } catch {
       if (saved) this.projectStore.projects.set(path, previous)
       else this.projectStore.projects.delete(path)
+      this.projectsEpoch++
       throw new HttpError(500, failure)
     }
-    this.notify()
+    this.notify(false)
     return this.projects().find((item) => item.path === path)!
   }
   // Removes a project from the sidebar. With `threads: true` its threads are deleted too (none
@@ -647,11 +1095,13 @@ export class AgentService {
     }
     if (project) {
       this.projectStore.projects.delete(path)
+      this.projectsEpoch++
       try {
         await this.projectStore.save()
       } catch {
         this.projectStore.projects.set(path, project)
-        this.notify()
+        this.projectsEpoch++
+        this.notify(false)
         throw new HttpError(500, 'Could not remove the project.')
       }
     }
@@ -677,16 +1127,46 @@ export class AgentService {
   // Counts notifications, so work shared between listeners (each open tab's live update) knows
   // when the state may have changed.
   version = 0
-  private notify() {
+  // Per-thread revision for WebSocket cache-hit switching: bumped on any change to that thread
+  // (or globally when an unscoped notify runs).
+  threadRev(id: string) {
+    return Math.max(this.threadRevs.get(id) ?? 0, this.globalRev)
+  }
+  private bumpRev(scope?: false | string | Iterable<string>) {
+    if (scope === false) return
+    const next = ++this.revCounter
+    if (scope === undefined) {
+      this.globalRev = next
+    } else if (typeof scope === 'string') {
+      this.threadRevs.set(scope, next)
+    } else {
+      for (const id of scope) this.threadRevs.set(id, next)
+    }
+  }
+  private notify(scope?: false | string | Iterable<string>) {
     this.version++
+    this.listMemo = undefined
+    this.projectsMemo = undefined
+    this.bumpRev(scope)
     for (const listener of this.listeners) listener()
   }
   private dirtyIds = new Set<string>()
   private dirtyAll = false
   private changed(id?: string | Iterable<string>) {
-    if (!id) this.dirtyAll = true
-    else if (typeof id === 'string') this.dirtyIds.add(id)
-    else for (const item of id) this.dirtyIds.add(item)
+    this.listMemo = undefined
+    this.projectsMemo = undefined
+    if (!id) {
+      this.dirtyAll = true
+      this.bumpRev(undefined)
+    } else if (typeof id === 'string') {
+      this.dirtyIds.add(id)
+      this.bumpRev(id)
+    } else {
+      for (const item of id) {
+        this.dirtyIds.add(item)
+        this.bumpRev(item)
+      }
+    }
     // Batch text bursts so the browser is updated at most ten times a second, and the disk at
     // most once a second (only dirty threads are serialized; see ThreadStore.saveSoon).
     if (!this.timer)
@@ -698,9 +1178,9 @@ export class AgentService {
         this.store.saveSoon(() => {
           this.persistenceError =
             'Could not save conversations. Check disk space and permissions, then restart the server.'
-          this.notify()
+          this.notify(false)
         }, ids)
-        this.notify()
+        this.notify(ids)
       }, 100)
   }
   baseSnapshot() {
@@ -720,8 +1200,19 @@ export class AgentService {
       thread: id ? (this.store.threads.get(id) ?? null) : null,
     }
   }
-  async bootstrap(): Promise<Bootstrap> {
-    const check = async (provider: Provider) => {
+  invalidateEnvCache() {
+    this.envCache = undefined
+    this.envPending = undefined
+  }
+  // Provider CLI + VS Code health: cached for 30s (keyed by configured executable paths) so
+  // reloads don't spawn 3 subprocesses on every /api/bootstrap.
+  private checkEnvironment() {
+    const key = `${process.env.VSCODE_BIN ?? ''}\0${providerExecutable('codex')}\0${providerExecutable('claude')}`
+    const now = Date.now()
+    if (this.envCache && this.envCache.key === key && now - this.envCache.at < 30_000)
+      return Promise.resolve(this.envCache.data)
+    if (this.envPending && this.envPending.key === key) return this.envPending.promise
+    const check = async (provider: Provider): Promise<ProviderHealth> => {
       try {
         const { stdout } = await exec(providerExecutable(provider), ['--version'], {
           timeout: 5_000,
@@ -731,11 +1222,25 @@ export class AgentService {
         return { installed: false }
       }
     }
-    const [codex, claude, vscode] = await Promise.all([
-      check('codex'),
-      check('claude'),
-      vscodeAvailable(),
-    ])
+    const promise = Promise.all([check('codex'), check('claude'), vscodeAvailable()])
+      .then(([codex, claude, vscode]) => {
+        const data = { codex, claude, vscode }
+        this.envCache = { key, at: Date.now(), data }
+        if (this.envPending?.promise === promise) this.envPending = undefined
+        return data
+      })
+      .catch((error) => {
+        if (this.envPending?.promise === promise) this.envPending = undefined
+        throw error
+      })
+    this.envPending = { key, promise }
+    return promise
+  }
+  warmEnvironment() {
+    void this.checkEnvironment().catch(() => {})
+  }
+  async bootstrap(): Promise<Bootstrap> {
+    const { codex, claude, vscode } = await this.checkEnvironment()
     return {
       ui: this.ui.settings,
       threads: this.list(),
@@ -2250,14 +2755,24 @@ export class AgentService {
     }
     if (!branch) return { branch: null }
     // Link to the branch on the remote it tracks; without one (or detached), the repository
-    // on origin, since the branch may not exist on GitHub.
-    const upstream = detached ? '' : await optional(['config', '--get', `branch.${branch}.remote`])
+    // on origin, since the branch may not exist on GitHub. Run config + origin lookup in parallel
+    // to avoid 3 sequential git subprocesses on every thread open.
+    const [upstream, mergeRaw, originUrl] = detached
+      ? ['', '', await optional(['remote', 'get-url', 'origin'])]
+      : await Promise.all([
+          optional(['config', '--get', `branch.${branch}.remote`]),
+          optional(['config', '--get', `branch.${branch}.merge`]),
+          optional(['remote', 'get-url', 'origin']),
+        ])
     const tracked = upstream && upstream !== '.'
     const remote = tracked ? upstream : 'origin'
-    const merge = tracked ? await optional(['config', '--get', `branch.${branch}.merge`]) : ''
-    const repo = remote.startsWith('-')
-      ? null
-      : githubRepoUrl(await optional(['remote', 'get-url', remote]))
+    const merge = tracked ? mergeRaw : ''
+    const remoteUrl = remote.startsWith('-')
+      ? ''
+      : remote === 'origin'
+        ? originUrl
+        : await optional(['remote', 'get-url', remote])
+    const repo = remoteUrl ? githubRepoUrl(remoteUrl) : null
     const url =
       repo && merge.startsWith('refs/heads/')
         ? githubBranchUrl(repo, merge.slice('refs/heads/'.length))
@@ -2548,8 +3063,9 @@ export function getService() {
     await service.projectStore.load()
     await service.ui.load()
     await service.browserStats.load()
-    // Load the agents' model lists now, so creating the first thread doesn't wait for them.
+    // Load the agents' model lists and CLI health now, so initial load and new threads don't wait.
     warmModels()
+    service.warmEnvironment()
     // Push notifications (push.ts): watch for finished, failed, and waiting threads from the start,
     // so they're sent even when no window is open.
     const push = pushIn(dirname(store.path))
