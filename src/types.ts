@@ -31,6 +31,9 @@ export type Message = {
   // A report from a helper thread to its lead (see server/orchestration): sent as a message so
   // the lead's agent reads it, shown as a card. The text holds the full report for the agent.
   report?: HelperReport
+  // Sent by t3 mini after a planned restart cut the turn off, so the agent continues
+  // (server/restart-resume.ts). Shown as a small note, not as your message.
+  resumed?: boolean
   // Set on a message that started a turn: the agent that ran it (a thread can switch agents),
   // and the recap it was sent first when it took over (see Thread.handoff).
   provider?: Provider
@@ -160,6 +163,9 @@ export type Thread = {
   // Lead threads: turns started by helper reports since your last message (capped, so reports
   // and replies can't loop forever).
   autoTurns?: number
+  // Its running turn was continued after a planned restart; cleared when a turn ends. A turn is
+  // continued only once (server/restart-resume.ts).
+  resumedAfterRestart?: boolean
   worktree?: ThreadWorktree
   model: string
   effort: string
@@ -347,7 +353,8 @@ export function editableMessage(thread: Pick<Thread, 'status' | 'provider' | 'me
   const turn = last?.turn
   // A helper's report isn't yours to edit, and a turn another agent ran can't be taken back
   // out of this one's memory.
-  if (!turn || last.report || (last.provider && last.provider !== thread.provider)) return undefined
+  if (!turn || last.report || last.resumed || (last.provider && last.provider !== thread.provider))
+    return undefined
   const undoable =
     thread.provider === 'claude'
       ? turn.fresh || Boolean(turn.claudeResumeAt)

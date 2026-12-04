@@ -592,6 +592,14 @@ const MessageView = memo(
     // Where this thread's uploads live: here, or on its machine (the hub).
     const base = useApiBase()
     // A helper thread's report to this (lead) thread: a card with a link to the helper.
+    // t3 mini's own follow-up after a restart cut the turn off: a note, not your message.
+    if (message.resumed)
+      return (
+        <article className="message resumed-note" data-message={message.id}>
+          <RotateCcw size={12} aria-hidden />
+          <span>Continued after t3 mini restarted</span>
+        </article>
+      )
     if (message.report)
       return (
         <article className="message report" data-message={message.id}>
@@ -2675,7 +2683,10 @@ export function Workspace({ threadId }: { threadId?: string }) {
   const sentMessages = (current: Thread) =>
     current.messages.filter(
       (message) =>
-        message.role === 'user' && !message.report && (message.text || message.attachments?.length),
+        message.role === 'user' &&
+        !message.report &&
+        !message.resumed &&
+        (message.text || message.attachments?.length),
     )
   // Puts a sent message's text and images back in the composer (or clears it).
   function fillComposer(current: Thread, message: Message | undefined) {

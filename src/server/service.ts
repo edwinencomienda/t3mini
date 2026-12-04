@@ -81,6 +81,7 @@ import { runCodex } from './providers/codex'
 import { runClaude } from './providers/claude'
 import { providerExecutable } from './cli-updates'
 import { conversationRecap, handoffRecap, switchAgent } from './handoff'
+import { resumeNote, shouldResume, takePlannedRestart } from './restart-resume'
 import {
   rewindRefused,
   type PromptImage,
@@ -1470,6 +1471,7 @@ export class AgentService {
     const thread = this.get(id)
     // You wrote: a lead may again react to its helpers' reports on its own.
     delete thread.autoTurns
+    delete thread.resumedAfterRestart
     let attachments
     try {
       attachments = await this.uploads.resolve(requested)
@@ -2002,6 +2004,8 @@ export class AgentService {
       if (!run.controller.signal.aborted)
         thread.error = error instanceof Error ? error.message : 'The provider failed.'
     } finally {
+      // The turn ended here (not cut off by a restart): the next one may be continued again.
+      delete thread.resumedAfterRestart
       for (const resolve of run.approvals.values()) resolve(false)
       run.approvals.clear()
       thread.approvals = []
@@ -2695,6 +2699,44 @@ export class AgentService {
     }
     return { ok: true }
   }
+  // After a planned restart (restart-resume.ts): each turn the restart cut off continues in the
+  // same agent session, with a note that tells the agent what happened. After a crash, or
+  // `t3mini stop` and start, they stay stopped.
+  async resumeAfterRestart(dataDir: string) {
+    const cutOff = [...this.store.cutOff]
+    this.store.cutOff.clear()
+    const planned = await takePlannedRestart(dataDir)
+    for (const [id, status] of cutOff) {
+      const thread = this.store.threads.get(id)
+      if (!thread || isActive(thread.status) || this.runs.has(id)) continue
+      if (!planned || !shouldResume(thread, status)) {
+        if (thread.resumedAfterRestart) {
+          delete thread.resumedAfterRestart
+          this.changed(id)
+        }
+        continue
+      }
+      thread.resumedAfterRestart = true
+      const error = thread.error
+      thread.error = undefined
+      const message: Message = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        text: resumeNote,
+        createdAt: new Date().toISOString(),
+        resumed: true,
+      }
+      thread.messages.push(message)
+      thread.updatedAt = message.createdAt
+      await this.startTurn(thread, message.text, [], message.id).catch(() => {
+        // Couldn't start (the agent's CLI is missing, say): stays stopped, as before.
+        thread.messages = thread.messages.filter((item) => item !== message)
+        thread.error = error
+        thread.status = 'interrupted'
+        this.changed(id)
+      })
+    }
+  }
   // A stopped run that's still exiting: wait for it to finish, so what comes next (a new turn,
   // an edit, a delete) never overlaps it. Returns the run still going, if any.
   async windDown(id: string) {
@@ -3121,6 +3163,8 @@ export function getService() {
       away,
     )
     watchActivities(hub, activitiesFor(service))
+    // Agents cut off by `t3mini restart` (a reinstall or update too) carry on.
+    void service.resumeAfterRestart(dirname(store.path)).catch(() => {})
     return service
   })())
 }

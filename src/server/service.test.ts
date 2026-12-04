@@ -1,10 +1,11 @@
-import { mkdtemp, readdir, rm, readFile } from 'node:fs/promises'
+import { cp, mkdtemp, readdir, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentService } from './service'
 import { ProjectStore, ThreadStore } from './store'
 import type { TitleWriter } from './titles'
+import { markPlannedRestart } from './restart-resume'
 import type { ProviderContext, Runner, Steer } from './providers/types'
 
 let directory: string
@@ -148,6 +149,63 @@ describe('agent lifecycle', () => {
     await recovered.load()
     expect(recovered.threads.get(created.id)?.status).toBe('interrupted')
     expect(recovered.threads.get(created.id)?.sessionId).toBe('native-session')
+  })
+})
+describe('continuing after a planned restart', () => {
+  // The data folder as the old server left it, opened by a new server. A copy, since the old
+  // one (still "running" here) would otherwise write the same files.
+  const restarted: { service: AgentService; dir: string }[] = []
+  async function restart(from = service, dir = directory) {
+    await from.store.save()
+    const copy = await mkdtemp(join(tmpdir(), 't3-mini-restart-'))
+    await cp(dir, copy, { recursive: true })
+    const store = new ThreadStore(join(copy, 'threads.json'))
+    await store.load()
+    started = new Promise((resolve) => {
+      markStarted = resolve
+    })
+    const next = { service: new AgentService(store, { codex: runner, claude: runner }), dir: copy }
+    restarted.push(next)
+    return next
+  }
+  afterEach(async () => {
+    for (const item of restarted.splice(0)) {
+      await item.service.close()
+      await rm(item.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('continues a cut-off turn in the same session, once', async () => {
+    const created = await thread()
+    await service.send(created.id, { text: 'Work' })
+    await started
+    await markPlannedRestart(directory)
+    const next = await restart()
+    await next.service.resumeAfterRestart(next.dir)
+    await started
+    const resumed = next.service.get(created.id)
+    expect(resumed.status).toBe('working')
+    expect(resumed.error).toBeUndefined()
+    expect(resumed.messages.at(-1)).toMatchObject({ role: 'user', resumed: true })
+    expect(context.prompt).toContain('t3 mini restarted')
+    expect(context.thread.sessionId).toBe('native-session')
+
+    // Cut off again: this time it stays stopped.
+    await markPlannedRestart(next.dir)
+    const third = await restart(next.service, next.dir)
+    await third.service.resumeAfterRestart(third.dir)
+    expect(third.service.get(created.id).status).toBe('interrupted')
+    expect(third.service.get(created.id).resumedAfterRestart).toBeUndefined()
+  })
+
+  it('leaves turns stopped after a crash or a plain stop and start', async () => {
+    const created = await thread()
+    await service.send(created.id, { text: 'Work' })
+    await started
+    const next = await restart()
+    await next.service.resumeAfterRestart(next.dir)
+    expect(next.service.get(created.id).status).toBe('interrupted')
+    expect(next.service.get(created.id).messages.some((message) => message.resumed)).toBe(false)
   })
 })
 

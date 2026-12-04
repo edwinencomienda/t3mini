@@ -15,18 +15,29 @@ import { Modal } from './Modal'
 type Mermaid = (typeof import('mermaid'))['default']
 type Purify = (typeof import('dompurify'))['default']
 let libraries: Promise<{ mermaid: Mermaid; purify: Purify }> | undefined
+// Mermaid's code couldn't be loaded (not a problem with the diagram): usually this page is from
+// before t3mini was updated or restarted, so its chunk names no longer exist on the server.
+class LoadFailed extends Error {
+  override name = 'LoadFailed'
+}
 const load = () =>
-  (libraries ??= Promise.all([import('mermaid'), import('dompurify')]).then(([mermaid, purify]) => {
-    // Links may only point inside the diagram (markers, gradients): nothing loads or opens.
-    purify.default.addHook('uponSanitizeAttribute', (_node, data) => {
-      if (
-        (data.attrName === 'href' || data.attrName === 'xlink:href') &&
-        !data.attrValue.startsWith('#')
-      )
-        data.keepAttr = false
+  (libraries ??= Promise.all([import('mermaid'), import('dompurify')])
+    .then(([mermaid, purify]) => {
+      // Links may only point inside the diagram (markers, gradients): nothing loads or opens.
+      purify.default.addHook('uponSanitizeAttribute', (_node, data) => {
+        if (
+          (data.attrName === 'href' || data.attrName === 'xlink:href') &&
+          !data.attrValue.startsWith('#')
+        )
+          data.keepAttr = false
+      })
+      return { mermaid: mermaid.default, purify: purify.default }
     })
-    return { mermaid: mermaid.default, purify: purify.default }
-  }))
+    .catch((error: unknown) => {
+      // Not kept: the next diagram tries again instead of failing for the rest of the page's life.
+      libraries = undefined
+      throw new LoadFailed(error instanceof Error ? error.message : String(error))
+    }))
 
 // Colors follow the app's palette (styles.css), so diagrams sit quietly in the chat.
 const palettes = {
@@ -250,7 +261,9 @@ function useDark() {
 }
 
 type State =
-  { status: 'drawing' } | { status: 'ready'; svg: string } | { status: 'error'; message: string }
+  | { status: 'drawing' }
+  | { status: 'ready'; svg: string }
+  | { status: 'error'; message: string; loadFailed?: boolean }
 function useDiagram(source: string): State {
   const dark = useDark()
   // Already drawn (back in a thread you've seen): shown at once, at its size, so the thread's
@@ -272,7 +285,13 @@ function useDiagram(source: string): State {
     const timer = setTimeout(() => {
       draw(source, dark).then(
         (svg) => !cancelled && setState({ status: 'ready', svg }),
-        (error: unknown) => !cancelled && setState({ status: 'error', message: errorText(error) }),
+        (error: unknown) =>
+          !cancelled &&
+          setState({
+            status: 'error',
+            message: errorText(error),
+            loadFailed: error instanceof LoadFailed,
+          }),
       )
     }, 120)
     return () => {
@@ -423,6 +442,17 @@ export const Diagram = memo(function Diagram({
             // Sanitized by DOMPurify in draw().
             dangerouslySetInnerHTML={{ __html: state.svg }}
           />
+        </div>
+      ) : state.status === 'error' && state.loadFailed ? (
+        <div className="diagram-error">
+          <AlertTriangle size={14} />
+          <div>
+            <strong>The diagram viewer couldn’t load.</strong>
+            <p>t3 mini was probably updated since this page opened. Reload to draw it.</p>
+            <button type="button" className="secondary" onClick={() => window.location.reload()}>
+              Reload page
+            </button>
+          </div>
         </div>
       ) : state.status === 'error' ? (
         <div className="diagram-error">

@@ -9,6 +9,7 @@ import { cp, mkdir, readdir, readFile, rm, rmdir, writeFile } from 'node:fs/prom
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import packageJson from '../package.json' with { type: 'json' }
+import { markPlannedRestart } from '../src/server/restart-resume'
 
 const version = packageJson.version
 const home = process.env.T3_MINI_HOME || join(homedir(), '.t3-mini')
@@ -304,6 +305,9 @@ const commands: Record<string, () => unknown> = {
   start,
   stop,
   restart: async () => {
+    // A planned restart (also how reinstalls and updates restart): agents it cuts off continue
+    // once the new server is up (src/server/restart-resume.ts). `t3mini stop` doesn't.
+    if (runningPid()) await markPlannedRestart(dataDir).catch(() => {})
     await stop()
     await start()
   },

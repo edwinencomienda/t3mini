@@ -3148,6 +3148,14 @@ body.resizing {
 
 /* Steering: queued / unsent labels under a message */
 /* A helper thread's report in its lead (orchestration). */
+/* t3 mini continued the turn after a restart (Message.resumed). */
+.message.resumed-note {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
 .report-card {
   display: flex;
   flex-direction: column;
@@ -4148,6 +4156,13 @@ body.resizing {
 .diagram-error svg {
   flex-shrink: 0;
   margin-top: 0.15rem;
+}
+.diagram-error p {
+  margin: 0.3rem 0 0.6rem;
+  color: var(--muted-foreground);
+}
+.diagram-error button {
+  color: var(--foreground);
 }
 .diagram-error pre {
   margin: 0.3rem 0 0;

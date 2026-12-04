@@ -5,7 +5,8 @@ import { isImageId } from './uploads'
 import { dirname, join } from 'node:path'
 import type { Project, Thread, UiSettings } from '../types'
 import { readUiSettings } from './ui-settings'
-import { isActive } from '../types'
+import { isActive, type Status } from '../types'
+import { interruptedByRestart, waitingCutByRestart } from './restart-resume'
 import { legacyPermission } from '../agent-settings'
 import { stopLeftoverCards } from './delegations'
 
@@ -22,6 +23,9 @@ type Changes = { writes: { id: string; contents: string; digest: string }[]; rem
 
 export class ThreadStore {
   threads = new Map<string, Thread>()
+  // Turns that were running when the server last stopped (by thread, with the status they had),
+  // for continuing them after a planned restart (restart-resume.ts).
+  cutOff = new Map<string, Status>()
   private queue: Promise<void> = Promise.resolve()
   // What each thread's file holds (a hash of its JSON), to skip threads that didn't change.
   private written = new Map<string, string>()
@@ -79,9 +83,11 @@ export class ThreadStore {
           }
         thread.permissionMode ??= legacyPermission(thread.provider)
         if (isActive(thread.status)) {
+          this.cutOff.set(thread.id, thread.status)
           thread.status = 'interrupted'
           thread.completedAt = new Date().toISOString()
-          thread.error = 'The server restarted during this turn.'
+          thread.error =
+            this.cutOff.get(thread.id) === 'waiting' ? waitingCutByRestart : interruptedByRestart
           thread.approvals = []
           thread.activities = thread.activities.map((activity) =>
             activity.status === 'running' ? { ...activity, status: 'failed' } : activity,
