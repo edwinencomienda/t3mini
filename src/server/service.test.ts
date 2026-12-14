@@ -434,6 +434,47 @@ it('searches conversations for the command palette, one excerpt per thread', asy
   expect(() => service.searchMessages('a')).toThrow()
   expect(() => service.searchMessages('x'.repeat(201))).toThrow()
 })
+it('returns the same results before, during and after background indexing', async () => {
+  const created = await thread()
+  await service.send(created.id, { text: 'Launch (staging)' })
+  await started
+  await settle(created.id, finish)
+  const cold = service.searchMessages('STAGING')
+  expect(cold).toHaveLength(1)
+  const warming = service['warmingFilters']
+  expect(warming).toBeDefined()
+  expect(service.searchMessages('(staging)')).toEqual(cold)
+  expect(service['warmingFilters']).toBe(warming)
+  await warming
+  expect(service.searchMessages('missing')).toEqual([])
+  expect(service.searchMessages('staging')).toEqual(cold)
+  expect(service['warmingFilters']).toBeUndefined()
+
+  await service.send(created.id, { text: 'Promote to production' })
+  await settle(created.id, finish)
+  expect(service.searchMessages('production')).toHaveLength(1)
+  await service['warmingFilters']
+  expect(service.searchMessages('staging')).toEqual(cold)
+  expect(service.searchMessages('production')).toHaveLength(1)
+})
+
+it('sees corrections to earlier replies even before the next batched update', async () => {
+  const created = await thread()
+  await service.send(created.id, { text: 'Start' })
+  await started
+  context.text('first', 'alpha')
+  context.text('second', 'bravo')
+  expect(service.searchMessages('ome')).toEqual([])
+  context.text('first', 'omega', true)
+  expect(service.searchMessages('omega')[0]?.snippet).toBe('omega')
+  context.text('second', ' charlie')
+  await settle(created.id, finish)
+  expect(service.searchMessages('alpha')).toEqual([])
+  await service['warmingFilters']
+  expect(service.searchMessages('omega')[0]?.snippet).toBe('omega')
+  expect(service.searchMessages('charlie')[0]?.snippet).toBe('bravo charlie')
+})
+
 it('narrows the sidebar search as you type, and sees new messages', async () => {
   const first = await thread()
   await service.send(first.id, { text: 'Deploy (the) app.example.com [staging]' })

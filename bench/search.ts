@@ -6,15 +6,15 @@
 // (100 threads, ~5,000 messages, ~2 M characters of text), 10 and 50 are ten and fifty times
 // that. Messages are random sentences from a vocabulary of ~2,000 words, with a few planted
 // words so rare, common, and missing words can be searched. For each scale it reports the
-// time per search through the service (median of repeated runs) for:
+// first search and background indexing time, then median warm timings for:
 //   - a rare word (a handful of threads), a common word (nearly every thread), and a word that
-//     matches nothing (the worst case: every message is read);
+//     matches nothing;
 //   - typing a word one letter at a time, as the sidebar sends it (each longer query only
 //     rechecks the threads that matched the shorter one);
 //   - the same search again after something changed (the narrowing is reset, so a full scan);
 //   - the whole route (/api/search with limit 500: search, excerpts, and JSON), what a tab waits on;
 //   - the old way (lowercasing every message, then includes), for comparison;
-// and the memory a burst of searches leaves behind (searching keeps no index).
+// and the memory a burst of searches leaves behind.
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,6 +126,15 @@ for (const scale of scales) {
       `${(data.chars / 1e6).toFixed(1)} M characters`,
   )
   const rows: [string, string, string][] = []
+  const coldStart = performance.now()
+  const cold = service.searchMessages('zephyrine', 500)
+  const returned = performance.now()
+  await service['warmingFilters']
+  rows.push(['First rare search', ms(returned - coldStart), cold.length + ' threads'])
+  rows.push(['Background filter build', ms(performance.now() - returned), 'after first search'])
+  touch()
+  if (JSON.stringify(service.searchMessages('zephyrine', 500)) !== JSON.stringify(cold))
+    throw new Error('Indexed results differ from the first search')
   for (const [label, query] of [
     ['Rare word', 'zephyrine'],
     ['Common word', 'deploy'],
@@ -182,7 +191,7 @@ for (const scale of scales) {
   gc()
   const after = process.memoryUsage().heapUsed
   console.log(
-    `  ${'Memory left after 200 searches'.padEnd(42)} ${mb(after - before).padStart(10)}   (no index is kept)`,
+    `  ${'Memory left after 200 searches'.padEnd(42)} ${mb(after - before).padStart(10)}   (after filters are warm)`,
   )
   await service.close()
   await rm(directory, { recursive: true, force: true })
@@ -204,6 +213,8 @@ for (const scale of scales) {
     )
     return (await response.text()).length
   }
+  await call('deploy')
+  await service['warmingFilters']
   const samples: number[] = []
   let bytes = 0
   for (let i = 0; i < 15; i++) {

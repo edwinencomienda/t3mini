@@ -1,4 +1,5 @@
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises'
+import { setImmediate as yieldToIO } from 'node:timers/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -261,20 +262,19 @@ type SearchFilter = {
   lastLen: number
 }
 const searchFilterCache = new WeakMap<Thread, SearchFilter>()
-function indexTextIntoFilter(filter: SearchFilter, text: string, startAt = 0) {
+function indexTextIntoFilter(filter: SearchFilter, text: string) {
   const len = text.length
   if (len < 2) return
-  const from = startAt > 2 ? startAt - 2 : 0
   const { bigrams, trigrams } = filter
   let c0 = 0
   let c1 = 0
-  for (let i = from; i < len; i++) {
+  for (let i = 0; i < len; i++) {
     let c = text.charCodeAt(i)
     if (c >= 65 && c <= 90) c |= 32
-    if (i > from) {
+    if (i > 0) {
       const h2 = ((c1 * 31) ^ c) & 511
       bigrams[h2 >>> 5]! |= 1 << (h2 & 31)
-      if (i > from + 1) {
+      if (i > 1) {
         const h3 = Math.imul((c0 << 14) ^ (c1 << 7) ^ c, 2654435761) >>> 20
         trigrams[h3 >>> 5]! |= 1 << (h3 & 31)
       }
@@ -283,49 +283,34 @@ function indexTextIntoFilter(filter: SearchFilter, text: string, startAt = 0) {
     c1 = c
   }
 }
-function searchFilterFor(thread: Thread): SearchFilter {
-  const msgs = thread.messages
-  const len = msgs.length
-  const last = len ? msgs[len - 1] : undefined
-  const lastLen = last ? last.text.length : 0
-  let filter = searchFilterCache.get(thread)
-  if (filter) {
-    if (filter.msgCount === len && filter.lastRef === last && filter.lastLen === lastLen) {
-      return filter
-    }
-    // Incremental fast path: only new text appended to the last message, or new messages pushed.
-    if (
-      len >= filter.msgCount &&
-      (filter.msgCount === 0 || msgs[filter.msgCount - 1] === filter.lastRef)
-    ) {
-      if (filter.msgCount > 0) {
-        const prevLast = msgs[filter.msgCount - 1]!
-        if (prevLast.text.length > filter.lastLen) {
-          indexTextIntoFilter(filter, prevLast.text, filter.lastLen)
-        } else if (prevLast.text.length < filter.lastLen) {
-          // Shrunk: rebuild cleanly.
-          filter = undefined
-        }
-      }
-      if (filter) {
-        for (let i = filter.msgCount; i < len; i++) indexTextIntoFilter(filter, msgs[i]!.text, 0)
-        filter.msgCount = len
-        filter.lastRef = last
-        filter.lastLen = lastLen
-        return filter
-      }
-    }
-  }
-  filter = {
-    trigrams: new Uint32Array(128),
-    bigrams: new Uint32Array(16),
-    msgCount: len,
+function currentFilter(thread: Thread) {
+  const filter = searchFilterCache.get(thread)
+  if (!filter || filter.msgCount !== thread.messages.length) return
+  const last = thread.messages.at(-1)
+  if (filter.lastRef === last && filter.lastLen === (last?.text.length ?? 0)) return filter
+}
+
+function buildSearchFilter(thread: Thread) {
+  const messages = thread.messages
+  const last = messages.at(-1)
+  // Reuse the completed prefix when a new turn was appended. Edits can remove it.
+  const prior = searchFilterCache.get(thread)
+  const prefix =
+    prior?.lastRef &&
+    messages[prior.msgCount - 1] === prior.lastRef &&
+    prior.lastRef.text.length === prior.lastLen
+      ? prior
+      : undefined
+  const filter: SearchFilter = {
+    trigrams: prefix?.trigrams ?? new Uint32Array(128),
+    bigrams: prefix?.bigrams ?? new Uint32Array(16),
+    msgCount: messages.length,
     lastRef: last,
-    lastLen,
+    lastLen: last?.text.length ?? 0,
   }
-  for (let i = 0; i < len; i++) indexTextIntoFilter(filter, msgs[i]!.text, 0)
+  for (let i = prefix?.msgCount ?? 0; i < messages.length; i++)
+    indexTextIntoFilter(filter, messages[i]!.text)
   searchFilterCache.set(thread, filter)
-  return filter
 }
 function compileQueryBits(
   lower: string,
@@ -874,8 +859,6 @@ export class AgentService {
     }
     return { project: this.projects().find((project) => project.path === path)!, added }
   }
-  // Threads whose messages mention the query (case-insensitive), newest first, one match per
-  // thread, with a short excerpt around it. For the command palette's "In messages" results.
   glance(id: string): ThreadGlance {
     const thread = this.get(id)
     const shorten = (text: string | undefined, length: number) => {
@@ -883,16 +866,18 @@ export class AgentService {
       if (!value) return undefined
       return value.length > length ? `${value.slice(0, length - 1).trimEnd()}…` : value
     }
-    const sent = thread.messages.filter((message) => !message.queued && !message.unsent)
-    // Your latest message (not a helper's report, which also arrives as a user message).
-    const lastMessage = shorten(
-      [...sent].reverse().find((message) => message.role === 'user' && !message.report)?.text,
-      160,
-    )
-    const lastReply = shorten(
-      [...sent].reverse().find((message) => message.role === 'assistant')?.text,
-      220,
-    )
+    let messageCount = 0
+    let user: Message | undefined
+    let reply: Message | undefined
+    for (let i = thread.messages.length - 1; i >= 0; i--) {
+      const message = thread.messages[i]!
+      if (message.queued || message.unsent) continue
+      messageCount++
+      if (message.role === 'user' && !message.report) user ??= message
+      if (message.role === 'assistant') reply ??= message
+    }
+    const lastMessage = shorten(user?.text, 160)
+    const lastReply = shorten(reply?.text, 220)
     const waitingOn = thread.status === 'waiting' ? thread.approvals[0]?.title : undefined
     return {
       id: thread.id,
@@ -907,12 +892,31 @@ export class AgentService {
       createdAt: thread.createdAt,
       updatedAt: thread.updatedAt,
       ...(thread.error ? { error: shorten(thread.error, 160) } : {}),
-      messageCount: sent.length,
+      messageCount,
       ...(lastMessage ? { lastMessage } : {}),
       ...(lastReply ? { lastReply } : {}),
       ...(waitingOn ? { waitingOn: shorten(waitingOn, 120) } : {}),
     }
   }
+  // Direct scans are cheaper than building filters on the first keystroke. Warm only
+  // threads we actually visited, yielding between batches so other requests can run.
+  private pendingFilters = new Set<Thread>()
+  private warmingFilters?: Promise<void>
+  private async warmSearchFilters() {
+    await yieldToIO()
+    let deadline = performance.now() + 2
+    for (const thread of this.pendingFilters) {
+      this.pendingFilters.delete(thread)
+      if (this.store.threads.get(thread.id) === thread && !isActive(thread.status))
+        buildSearchFilter(thread)
+      if (performance.now() >= deadline) {
+        await yieldToIO()
+        deadline = performance.now() + 2
+      }
+    }
+    this.warmingFilters = undefined
+  }
+
   // Threads whose messages mention the query (case-insensitive), newest first, one match per
   // thread (its latest mention), with a short excerpt around it. For the command palette's "In
   // messages" results and the sidebar's search (which asks for more with `limit`).
@@ -973,7 +977,11 @@ export class AgentService {
     let truncated = false
     for (let i = 0; i < candidates.length; i++) {
       const thread = candidates[i]!
-      if (queryBits && !filterMayMatch(searchFilterFor(thread), queryBits)) continue
+      if (queryBits && !isActive(thread.status)) {
+        const filter = currentFilter(thread)
+        if (!filter) this.pendingFilters.add(thread)
+        else if (!filterMayMatch(filter, queryBits)) continue
+      }
       const msgs = thread.messages
       for (let index = msgs.length - 1; index >= 0; index--) {
         const message = msgs[index]!
@@ -987,6 +995,7 @@ export class AgentService {
         break
       }
     }
+    if (this.pendingFilters.size) this.warmingFilters ??= this.warmSearchFilters()
     this.lastSearch = {
       query: lower,
       version: this.version,
@@ -1154,6 +1163,8 @@ export class AgentService {
   private dirtyIds = new Set<string>()
   private dirtyAll = false
   private changed(id?: string | Iterable<string>) {
+    // Searches can arrive before the batched notification increments version.
+    this.lastSearch = undefined
     this.listMemo = undefined
     this.projectsMemo = undefined
     if (!id) {
@@ -1774,9 +1785,17 @@ export class AgentService {
       },
       text: (id, text, replace) => {
         const messageId = `${thread.provider}:${id}`
-        const existing = thread.messages.find((message) => message.id === messageId)
-        if (existing) existing.text = replace ? text : existing.text + text
-        else
+        // Most chunks extend the last reply. Earlier messages can still receive corrections.
+        const last = thread.messages.at(-1)
+        const existing =
+          last?.id === messageId
+            ? last
+            : thread.messages.find((message) => message.id === messageId)
+        if (existing) {
+          if (existing !== last || (replace && searchFilterCache.get(thread)?.lastRef === existing))
+            searchFilterCache.delete(thread)
+          existing.text = replace ? text : existing.text + text
+        } else
           thread.messages.push({
             id: messageId,
             role: 'assistant',
@@ -2749,6 +2768,7 @@ export class AgentService {
     return run
   }
   async close() {
+    this.pendingFilters.clear()
     await Promise.all(
       [...this.runs.entries()].map(async ([id, run]) => {
         await this.stop(id)
